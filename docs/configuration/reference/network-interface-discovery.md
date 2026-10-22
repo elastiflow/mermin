@@ -16,7 +16,7 @@ A full configuration example can be found in the [Default Configuration](../defa
 
   **Type:** List of Strings
 
-  **Default:** `["veth*", "tunl*", "ip6tnl*", "vxlan*", "flannel*", "cali*", "cilium_*", "lxc*", "gke*", "eni*", "azure*", "ovn-k8s*"]`
+  **Default:** `["veth*", "cali*", "cilium_*", "lxc*", "gke*", "eni*", "azure*", "ovn-k8s*"]`
 
   **Example:** Monitor only physical interfaces
 
@@ -224,10 +224,9 @@ discovery "instrument" {
 
 **Strategy**: Complete visibility without flow duplication
 
-* **`veth*`** captures all same-node pod-to-pod traffic (works with all bridge-based CNIs)
-* **Tunnel/overlay interfaces** (`tunl*`, `ip6tnl*`, `vxlan*`, `flannel*`) capture inter-node traffic for both IPv4 and IPv6
+* **`veth*`** captures all pod traffic on each node (works with all bridge-based CNIs)
 * **CNI-specific interfaces** (`cali*`, `cilium_*`, `lxc*`, `gke*`, `eni*`, `azure*`, `ovn-k8s*`) for various network plugins
-* **No physical interfaces** (`eth*`, `ens*`) or bridge interfaces (`cni0`, `docker0`) to avoid duplication or missing same-node traffic
+* **No tunnel devices** (`tunl*`, `ip6tnl*`, `vxlan*`, `flannel*`), **physical interfaces** (`eth*`, `ens*`), or bridge interfaces (`cni0`, `docker0`), because they carry the same packets and would count them twice
 
 This works for most CNI configurations including Flannel, Calico, Cilium, kindnetd, and cloud providers. Supports dual-stack (IPv4+IPv6) clusters.
 
@@ -692,7 +691,7 @@ discovery "instrument" {
 ```hcl
 discovery "instrument" {
   # Not the default: use when you want inter-node/external traffic only.
-  # The actual default is the complete-visibility set (veth*, tunl*, etc.) above.
+  # The actual default is the pod-interface set (veth*, cali*, etc.) above.
   interfaces = ["eth*", "ens*", "en*"]
 }
 ```
