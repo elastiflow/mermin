@@ -1,7 +1,27 @@
-use mermin_common::tcp::{
-    TCP_FLAG_ACK, TCP_FLAG_CWR, TCP_FLAG_ECE, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TCP_FLAG_URG,
+use mermin_common::{
+    FlowStats,
+    tcp::{
+        TCP_FLAG_ACK, TCP_FLAG_CWR, TCP_FLAG_ECE, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+        TCP_FLAG_SYN, TCP_FLAG_URG,
+    },
 };
+
+/// Request-to-response timing of a TCP flow, in nanoseconds.
+///
+/// A "transaction" is the gap between the last payload packet of a request and the first
+/// payload packet of the response that follows it, as seen at the capture point. The values
+/// are cumulative over the flow's lifetime so far (they are not reset between exports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxnTiming {
+    /// Mean request-to-response gap.
+    pub latency_ns: i64,
+    /// Largest single request-to-response gap.
+    pub latency_max_ns: i64,
+    /// Smoothed variation between consecutive gaps (RFC 3550 style estimator).
+    pub jitter_ns: i64,
+    /// Number of request-to-response gaps the mean covers.
+    pub count: i64,
+}
 
 /// Individual TCP flag as specified in the TCP header
 /// Based on IANA "TCP Header Flags" registry
@@ -80,6 +100,43 @@ impl TcpFlags {
         }
 
         syn_ack_ns.saturating_sub(syn_ns) as i64
+    }
+
+    /// Request-to-response timing for a flow, or `None` when no complete request/response
+    /// pair has been seen.
+    ///
+    /// eBPF records two accumulators: forward-to-reverse gaps and reverse-to-forward gaps,
+    /// where "forward" is the direction of the flow's first packet. Only the gaps that start
+    /// with a request are transaction latencies. The gaps that start with a response measure
+    /// the idle time before the next request, so they are ignored here.
+    /// `client_sends_forward` says which accumulator holds the requests: true when the flow's
+    /// source (first packet sender) is the client.
+    pub fn transaction_timing_from_stats(
+        stats: &FlowStats,
+        client_sends_forward: bool,
+    ) -> Option<TxnTiming> {
+        let (sum, count, max, jitter) = if client_sends_forward {
+            (
+                stats.tcp_txn_fwd_sum_ns,
+                stats.tcp_txn_fwd_count,
+                stats.tcp_txn_fwd_max_ns,
+                stats.tcp_jitter_fwd_ns,
+            )
+        } else {
+            (
+                stats.tcp_txn_rev_sum_ns,
+                stats.tcp_txn_rev_count,
+                stats.tcp_txn_rev_max_ns,
+                stats.tcp_jitter_rev_ns,
+            )
+        };
+
+        (count > 0).then(|| TxnTiming {
+            latency_ns: Self::transaction_latency_from_stats(sum, count),
+            latency_max_ns: max.min(i64::MAX as u64) as i64,
+            jitter_ns: i64::from(jitter),
+            count: i64::from(count),
+        })
     }
 
     /// Average transaction latency from sum and count (nanoseconds).

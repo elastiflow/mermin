@@ -36,19 +36,32 @@
 //!
 //! 1. **Listen Port State** (most reliable): If either port of the first packet matches
 //!    a local listening port tracked in the eBPF map, the listening side is the server.
+//!    The map is a startup snapshot of host-namespace listeners keyed by port and
+//!    protocol only (see `listening_ports`), so it is evidence, not proof.
 //!
-//! 2. **TCP Handshake Flags**: For TCP flows, analyzes the first packet's flags:
-//!    - SYN or final ACK → source is the CLIENT
+//! 2. **TCP SYN Sender**: If eBPF saw a SYN without ACK on the flow, whoever sent it is
+//!    the client. This is authoritative whichever packet came first.
+//!
+//! 3. **TCP Handshake Flags**: For TCP flows, analyzes the first packet's flags:
+//!    - SYN → source is the CLIENT
 //!    - SYN-ACK → source is the SERVER
 //!
-//! 3. **Port Number Heuristic**: Higher port number is typically the client.
+//!    A bare ACK is *not* handled here: it is the third handshake packet only if
+//!    Mermin saw the handshake, and it is just as likely to be mid-stream traffic from
+//!    either endpoint. It is a last resort, see rule 6.
 //!
-//! 4. **ICMP Type-Based Logic**:
+//! 4. **Port Number Heuristic**: Higher port number is typically the client.
+//!
+//! 5. **ICMP Type-Based Logic**:
 //!    - Request types (Echo Request, Timestamp Request, etc.) → CLIENT
 //!    - Reply types (Echo Reply, Timestamp Reply, etc.) → SERVER
 //!    - Error/informational types → INTERNAL
 //!
-//! 5. **Fallback**: If no rule matches, returns INTERNAL.
+//! 6. **TCP ACK-only fallback**: A TCP first packet that is exactly ACK, when nothing
+//!    above decided, is treated as the final handshake ACK → source is the CLIENT.
+//!    This is a weak guess.
+//!
+//! 7. **Fallback**: If no rule matches, returns INTERNAL.
 //!
 //! # Examples
 //!
@@ -211,13 +224,22 @@ impl DirectionInferrer {
             return source;
         }
 
-        if stats.protocol == IpProto::Tcp
-            && let Some(source) = Self::check_tcp_handshake(stats)
-        {
-            return source;
+        Self::infer_without_listening_ports(stats)
+    }
+
+    /// Rules 2 to 7: everything that needs no listening-port lookup, in priority order.
+    fn infer_without_listening_ports(stats: &FlowStats) -> SpanKind {
+        if stats.protocol == IpProto::Tcp {
+            if let Some(source) = Self::check_syn_sender(stats) {
+                return source;
+            }
+
+            if let Some(source) = Self::check_tcp_handshake(stats) {
+                return source;
+            }
         }
 
-        // Rule 3 compares the first packet's ports, so it also yields the source's role.
+        // Rule 4 compares the first packet's ports, so it also yields the source's role.
         if matches!(stats.protocol, IpProto::Tcp | IpProto::Udp)
             && let Some(source) = Self::check_ephemeral_port(stats.src_port, stats.dst_port)
         {
@@ -226,6 +248,13 @@ impl DirectionInferrer {
 
         if matches!(stats.protocol, IpProto::Icmp | IpProto::Ipv6Icmp)
             && let Some(source) = Self::check_icmp_type(stats)
+        {
+            return source;
+        }
+
+        // Weakest TCP evidence: only used when nothing above decided.
+        if stats.protocol == IpProto::Tcp
+            && let Some(source) = Self::check_tcp_ack_only_fallback(stats)
         {
             return source;
         }
@@ -311,35 +340,45 @@ impl DirectionInferrer {
         classify_listening(src_listening, dst_listening)
     }
 
-    /// Rule 2: TCP Handshake Analysis using the first packet's flags
+    /// Rule 2: TCP SYN sender
     ///
-    /// Returns the role of **source**: SYN and the final ACK come from the client, SYN-ACK
-    /// from the server. The capture hook (ingress or egress) does not matter, because the
-    /// flags identify who sent the packet (source) regardless of where it was seen.
+    /// eBPF records the direction of the first SYN without ACK seen on the flow
+    /// (`FlowStats::tcp_syn_sender`). The SYN is always sent by the client, so the source
+    /// is the client when the SYN travelled in the first packet's direction and the
+    /// server otherwise. Returns `None` when no SYN was seen.
+    fn check_syn_sender(stats: &FlowStats) -> Option<SpanKind> {
+        match stats.tcp_syn_sender {
+            FlowStats::TCP_SYN_SENDER_FORWARD => Some(SpanKind::Client),
+            FlowStats::TCP_SYN_SENDER_REVERSE => Some(SpanKind::Server),
+            _ => None,
+        }
+    }
+
+    /// Rule 3: TCP handshake analysis using the first packet's flags
     ///
-    /// Handles all three handshake packets as the first observed packet, including
-    /// late-start cases where Mermin begins observing mid-handshake.
+    /// Returns the role of **source**: SYN comes from the client, SYN-ACK from the
+    /// server. The capture hook (ingress or egress) does not matter, because the flags
+    /// identify who sent the packet (source) regardless of where it was seen.
     ///
-    /// Note: Only examines the FIRST packet's flags (forward_tcp_flags). If Mermin
-    /// starts observing mid-connection, this check will fail and fall through to
-    /// ephemeral port heuristics.
+    /// A pure ACK is deliberately *not* decided here. It is the third handshake packet
+    /// only if the handshake was observed, and otherwise ordinary mid-stream traffic that
+    /// either endpoint may have sent, so it must not pre-empt the port heuristic. See
+    /// [`Self::check_tcp_ack_only_fallback`].
+    ///
+    /// Only examines the FIRST packet's flags (`forward_tcp_flags`). A flow that starts
+    /// mid-connection returns `None` and falls through to the port heuristic.
     fn check_tcp_handshake(stats: &FlowStats) -> Option<SpanKind> {
         const SYN_ACK: u8 = TCP_FLAG_SYN | TCP_FLAG_ACK;
 
         let flags = stats.forward_tcp_flags;
 
-        // Distinguish between SYN, SYN-ACK, and pure ACK (third handshake packet)
         let is_syn_only = (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0;
         let is_syn_ack = (flags & SYN_ACK) == SYN_ACK;
-        // Pure ACK for third handshake packet - must not have other flags like PSH/FIN
-        let is_ack_only = flags == TCP_FLAG_ACK;
 
-        // The initial SYN (packet 1) and the final ACK (packet 3) are sent by the client.
-        if is_syn_only || is_ack_only {
+        if is_syn_only {
             return Some(SpanKind::Client);
         }
 
-        // The SYN-ACK (packet 2) is sent by the server.
         if is_syn_ack {
             return Some(SpanKind::Server);
         }
@@ -347,7 +386,17 @@ impl DirectionInferrer {
         None
     }
 
-    /// Rule 3: Port Number Heuristic (ephemeral vs well-known ports)
+    /// Rule 6: TCP ACK-only fallback (weak evidence)
+    ///
+    /// A first packet of exactly ACK (no PSH/FIN/RST) is treated as the final handshake
+    /// ACK, so the source is the client. It runs after the port and ICMP rules because a
+    /// bare ACK is also what a flow re-created after the 20 s idle timeout starts with, in
+    /// which case the source can be either endpoint.
+    fn check_tcp_ack_only_fallback(stats: &FlowStats) -> Option<SpanKind> {
+        (stats.forward_tcp_flags == TCP_FLAG_ACK).then_some(SpanKind::Client)
+    }
+
+    /// Rule 4: Port Number Heuristic (ephemeral vs well-known ports)
     ///
     /// Uses Linux's default ephemeral port range (32768-65535) to identify clients.
     /// If one port is ephemeral and the other is not, the ephemeral port is the client.
@@ -383,7 +432,7 @@ impl DirectionInferrer {
         }
     }
 
-    /// Rule 4: ICMP Type-Based Logic using the message type
+    /// Rule 5: ICMP Type-Based Logic using the message type
     ///
     /// Requests are sent by the client and replies by the server, so the first packet's
     /// message type identifies the role of source regardless of the capture hook.
@@ -441,14 +490,21 @@ mod tests {
             tcp_syn_ack_ns: 0,
             tcp_last_payload_fwd_ns: 0,
             tcp_last_payload_rev_ns: 0,
-            tcp_txn_sum_ns: 0,
+            tcp_txn_fwd_sum_ns: 0,
+            tcp_txn_rev_sum_ns: 0,
+            tcp_txn_fwd_max_ns: 0,
+            tcp_txn_rev_max_ns: 0,
             src_ip: [192, 168, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             dst_ip: [192, 168, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ifindex: 1,
             ip_flow_label: 0,
             reverse_ip_flow_label: 0,
-            tcp_txn_count: 0,
-            tcp_jitter_avg_ns: 0,
+            tcp_txn_fwd_count: 0,
+            tcp_txn_rev_count: 0,
+            tcp_jitter_fwd_ns: 0,
+            tcp_jitter_rev_ns: 0,
+            tcp_prev_fwd_gap_ns: 0,
+            tcp_prev_rev_gap_ns: 0,
             ether_type: EtherType::Ipv4,
             src_port: 50000,
             dst_port: 80,
@@ -468,6 +524,7 @@ mod tests {
             tcp_state: ConnectionState::default(),
             forward_tcp_flags: 0,
             reverse_tcp_flags: 0,
+            tcp_syn_sender: 0,
             icmp_type: 0,
             icmp_code: 0,
             reverse_icmp_type: 0,
@@ -505,15 +562,69 @@ mod tests {
     }
 
     #[test]
-    fn test_tcp_handshake_final_ack_source_is_client() {
+    fn test_tcp_handshake_pure_ack_is_not_decided() {
         for direction in [Direction::Egress, Direction::Ingress] {
             let mut stats = create_test_stats(IpProto::Tcp);
             stats.direction = direction;
             stats.forward_tcp_flags = 0x10;
 
-            let result = DirectionInferrer::check_tcp_handshake(&stats);
+            assert_eq!(
+                DirectionInferrer::check_tcp_handshake(&stats),
+                None,
+                "direction={direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ack_only_fallback_source_is_client() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Tcp);
+            stats.direction = direction;
+            stats.forward_tcp_flags = 0x10;
+
+            let result = DirectionInferrer::check_tcp_ack_only_fallback(&stats);
             assert_eq!(result, Some(SpanKind::Client), "direction={direction:?}");
         }
+    }
+
+    #[test]
+    fn test_ack_only_fallback_ignores_other_flags() {
+        for flags in [0x00, 0x02, 0x12, 0x18, 0x11, 0x14] {
+            let mut stats = create_test_stats(IpProto::Tcp);
+            stats.forward_tcp_flags = flags;
+            assert_eq!(
+                DirectionInferrer::check_tcp_ack_only_fallback(&stats),
+                None,
+                "flags={flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_syn_sender_forward_means_source_is_client() {
+        let mut stats = create_test_stats(IpProto::Tcp);
+        stats.tcp_syn_sender = FlowStats::TCP_SYN_SENDER_FORWARD;
+        assert_eq!(
+            DirectionInferrer::check_syn_sender(&stats),
+            Some(SpanKind::Client)
+        );
+    }
+
+    #[test]
+    fn test_syn_sender_reverse_means_source_is_server() {
+        let mut stats = create_test_stats(IpProto::Tcp);
+        stats.tcp_syn_sender = FlowStats::TCP_SYN_SENDER_REVERSE;
+        assert_eq!(
+            DirectionInferrer::check_syn_sender(&stats),
+            Some(SpanKind::Server)
+        );
+    }
+
+    #[test]
+    fn test_syn_sender_unknown_is_not_decided() {
+        let stats = create_test_stats(IpProto::Tcp);
+        assert_eq!(DirectionInferrer::check_syn_sender(&stats), None);
     }
 
     #[test]
@@ -687,7 +798,7 @@ mod tests {
     fn test_source_role_is_independent_of_capture_hook() {
         // A capture point does not have to be an endpoint, so whether the first packet
         // was seen on an ingress or an egress hook must never change the source's role.
-        for flags in [0x02, 0x12, 0x10] {
+        for flags in [0x02, 0x12] {
             let roles: Vec<_> = BOTH_DIRECTIONS
                 .iter()
                 .map(|&direction| {
@@ -779,7 +890,6 @@ mod tests {
         let positions = [
             (0x02, SpanKind::Client), // SYN
             (0x12, SpanKind::Server), // SYN-ACK
-            (0x10, SpanKind::Client), // final ACK
         ];
 
         for (flags, source_role) in positions {
@@ -946,5 +1056,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- Rule ordering (SYN sender, ephemeral ports, ACK-only fallback) ----
+
+    const ACK: u8 = 0x10;
+
+    #[test]
+    fn test_mid_stream_ack_from_client_port_uses_ephemeral_rule() {
+        // First packet is a mid-stream ACK sent from the ephemeral port: the port rule
+        // decides, and the ACK-only guess must not pre-empt it.
+        for direction in BOTH_DIRECTIONS {
+            let mut stats = stats_with_first_packet(IpProto::Tcp, false, direction);
+            stats.forward_tcp_flags = ACK;
+
+            assert_eq!(
+                DirectionInferrer::infer_without_listening_ports(&stats),
+                SpanKind::Client,
+                "direction={direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mid_stream_ack_from_server_port_is_server() {
+        // First packet is a mid-stream ACK sent by the server (well-known source port).
+        // The old rule 2 called this a CLIENT; now the port rule says the source is the server.
+        for direction in BOTH_DIRECTIONS {
+            let mut stats = stats_with_first_packet(IpProto::Tcp, true, direction);
+            stats.forward_tcp_flags = ACK;
+
+            assert_eq!(
+                DirectionInferrer::infer_without_listening_ports(&stats),
+                SpanKind::Server,
+                "direction={direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ack_only_fallback_applies_when_ports_are_inconclusive() {
+        let mut stats = create_test_stats(IpProto::Tcp);
+        stats.src_port = 80;
+        stats.dst_port = 443;
+        stats.forward_tcp_flags = ACK;
+
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Client
+        );
+    }
+
+    #[test]
+    fn test_other_mid_stream_flags_with_inconclusive_ports_are_internal() {
+        let mut stats = create_test_stats(IpProto::Tcp);
+        stats.src_port = 80;
+        stats.dst_port = 443;
+        stats.forward_tcp_flags = 0x18; // PSH+ACK
+
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Internal
+        );
+    }
+
+    #[test]
+    fn test_syn_sender_overrides_weaker_rules() {
+        // The first packet is a data packet from the well-known port, which the port rule
+        // alone would call the server, but the SYN travelled in the same direction, so the
+        // source is the client.
+        let mut stats = stats_with_first_packet(IpProto::Tcp, true, Direction::Egress);
+        stats.forward_tcp_flags = 0x18;
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Server
+        );
+
+        stats.tcp_syn_sender = FlowStats::TCP_SYN_SENDER_FORWARD;
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Client
+        );
+
+        // SYN sent the other way: the source is the server.
+        let mut stats = stats_with_first_packet(IpProto::Tcp, false, Direction::Egress);
+        stats.forward_tcp_flags = 0x18;
+        stats.tcp_syn_sender = FlowStats::TCP_SYN_SENDER_REVERSE;
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Server
+        );
+    }
+
+    #[test]
+    fn test_syn_first_packet_without_syn_sender_is_client() {
+        let mut stats = stats_with_first_packet(IpProto::Tcp, false, Direction::Egress);
+        stats.forward_tcp_flags = 0x02;
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Client
+        );
+    }
+
+    #[test]
+    fn test_syn_sender_is_ignored_for_non_tcp() {
+        let mut stats = stats_with_first_packet(IpProto::Udp, true, Direction::Egress);
+        stats.tcp_syn_sender = FlowStats::TCP_SYN_SENDER_FORWARD;
+        assert_eq!(
+            DirectionInferrer::infer_without_listening_ports(&stats),
+            SpanKind::Server
+        );
     }
 }

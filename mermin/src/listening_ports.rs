@@ -1,8 +1,13 @@
 //! Listening port scanner for client/server direction inference.
 //!
 //! This module scans `/proc/net/{tcp,tcp6,udp,udp6}` at startup to populate
-//! the eBPF LISTENING_PORTS map with existing listeners. After startup,
-//! eBPF kprobes maintain the map in real-time.
+//! the eBPF LISTENING_PORTS map with existing listeners.
+//!
+//! The map is a one-time snapshot: nothing updates it after startup, so services that
+//! start listening later (or stop listening) are not reflected. Entries are keyed by port
+//! and protocol only, with no network namespace or address, and the scan reads the
+//! host's namespace, so a match on an interface in another namespace is a coincidence of
+//! port numbers rather than proof that the local endpoint is the listener.
 
 use std::{
     fs::File,

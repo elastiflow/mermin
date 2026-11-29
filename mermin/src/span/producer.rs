@@ -47,9 +47,27 @@ use crate::{
         ebpf_guard::EbpfFlowGuard,
         flow::{FlowEndReason, FlowSpan, SpanAttributes},
         opts::SpanOptions,
-        tcp::TcpFlags,
+        tcp::{TcpFlags, TxnTiming},
     },
 };
+
+/// Request-to-response timing for a TCP flow, or `None` for non-TCP flows, flows whose
+/// source role is unknown, and flows without a complete request/response pair.
+///
+/// `source_kind` is the inferred role of `source.*`, the sender of the flow's first packet.
+/// eBPF's "forward" direction is the first packet's direction, so the client sends forward
+/// exactly when `source.*` is the client.
+pub(crate) fn tcp_txn_timing(stats: &FlowStats, source_kind: &SpanKind) -> Option<TxnTiming> {
+    if stats.protocol != IpProto::Tcp {
+        return None;
+    }
+    let client_sends_forward = match source_kind {
+        SpanKind::Client => true,
+        SpanKind::Server => false,
+        _ => return None,
+    };
+    TcpFlags::transaction_timing_from_stats(stats, client_sends_forward)
+}
 
 /// ## Concurrency Model
 ///
@@ -924,6 +942,7 @@ impl FlowWorker {
         let local_kind = local_role(&span_kind, stats.direction);
         let is_server = local_kind == SpanKind::Server;
         let is_client = local_kind == SpanKind::Client;
+        let txn_timing = tcp_txn_timing(stats, &span_kind);
 
         let flow_direction = FlowDirection::from(span_kind.clone());
 
@@ -996,24 +1015,12 @@ impl FlowWorker {
                             stats.tcp_syn_ack_ns,
                         )
                     }),
-                flow_tcp_svc_latency: (is_tcp && is_server && stats.tcp_txn_count > 0).then(|| {
-                    TcpFlags::transaction_latency_from_stats(
-                        stats.tcp_txn_sum_ns,
-                        stats.tcp_txn_count,
-                    )
-                }),
-                flow_tcp_svc_jitter: (is_tcp && is_server && stats.tcp_txn_count > 0)
-                    .then_some(stats.tcp_jitter_avg_ns as i64),
-                flow_tcp_rndtrip_latency: (is_tcp && is_client && stats.tcp_txn_count > 0).then(
-                    || {
-                        TcpFlags::transaction_latency_from_stats(
-                            stats.tcp_txn_sum_ns,
-                            stats.tcp_txn_count,
-                        )
-                    },
-                ),
-                flow_tcp_rndtrip_jitter: (is_tcp && is_client && stats.tcp_txn_count > 0)
-                    .then_some(stats.tcp_jitter_avg_ns as i64),
+                flow_tcp_svc_latency: txn_timing.filter(|_| is_server).map(|t| t.latency_ns),
+                flow_tcp_svc_jitter: txn_timing.filter(|_| is_server).map(|t| t.jitter_ns),
+                flow_tcp_rndtrip_latency: txn_timing.filter(|_| is_client).map(|t| t.latency_ns),
+                flow_tcp_rndtrip_jitter: txn_timing.filter(|_| is_client).map(|t| t.jitter_ns),
+                flow_tcp_txn_count: txn_timing.map(|t| t.count),
+                flow_tcp_txn_latency_max: txn_timing.map(|t| t.latency_max_ns),
 
                 process_pid: (stats.pid != 0).then_some(stats.pid),
                 process_executable_name: (stats.pid != 0).then(|| {
@@ -1762,12 +1769,13 @@ async fn record_flow(
             );
         }
 
-        if stats.tcp_txn_count > 0 {
-            let current_latency = Some(TcpFlags::transaction_latency_from_stats(
-                stats.tcp_txn_sum_ns,
-                stats.tcp_txn_count,
-            ));
-            let current_jitter = Some(stats.tcp_jitter_avg_ns as i64);
+        if let Some(txn) = tcp_txn_timing(&stats, &flow_span.span_kind) {
+            let current_latency = Some(txn.latency_ns);
+            let current_jitter = Some(txn.jitter_ns);
+
+            let attrs = flow_span.attrs_mut();
+            attrs.flow_tcp_txn_count = Some(txn.count);
+            attrs.flow_tcp_txn_latency_max = Some(txn.latency_max_ns);
 
             // Latency attributes depend on the local role, so gate them on the local
             // role rather than the source's role (which `span_kind` carries).
@@ -2295,14 +2303,21 @@ mod tests {
             tcp_syn_ack_ns: 0,
             tcp_last_payload_fwd_ns: 0,
             tcp_last_payload_rev_ns: 0,
-            tcp_txn_sum_ns: 0,
+            tcp_txn_fwd_sum_ns: 0,
+            tcp_txn_rev_sum_ns: 0,
+            tcp_txn_fwd_max_ns: 0,
+            tcp_txn_rev_max_ns: 0,
             src_ip: [192, 168, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             dst_ip: [192, 168, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ifindex: 1,
             ip_flow_label: 0,
             reverse_ip_flow_label: 0,
-            tcp_txn_count: 0,
-            tcp_jitter_avg_ns: 0,
+            tcp_txn_fwd_count: 0,
+            tcp_txn_rev_count: 0,
+            tcp_jitter_fwd_ns: 0,
+            tcp_jitter_rev_ns: 0,
+            tcp_prev_fwd_gap_ns: 0,
+            tcp_prev_rev_gap_ns: 0,
             ether_type: EtherType::Ipv4,
             src_port: 12345,
             dst_port: 80,
@@ -2322,6 +2337,7 @@ mod tests {
             tcp_state: ConnectionState::default(),
             forward_tcp_flags: 0,
             reverse_tcp_flags: 0,
+            tcp_syn_sender: 0,
             icmp_type: 0,
             icmp_code: 0,
             reverse_icmp_type: 0,
@@ -2489,122 +2505,85 @@ mod tests {
         std::mem::forget(worker);
     }
 
+    fn tcp_stats_with_txns(fwd: (u64, u32, u64, u32), rev: (u64, u32, u64, u32)) -> FlowStats {
+        let mut s = create_test_tcp_stats(0x10);
+        s.tcp_txn_fwd_sum_ns = fwd.0;
+        s.tcp_txn_fwd_count = fwd.1;
+        s.tcp_txn_fwd_max_ns = fwd.2;
+        s.tcp_jitter_fwd_ns = fwd.3;
+        s.tcp_txn_rev_sum_ns = rev.0;
+        s.tcp_txn_rev_count = rev.1;
+        s.tcp_txn_rev_max_ns = rev.2;
+        s.tcp_jitter_rev_ns = rev.3;
+        s
+    }
+
     #[test]
-    fn test_tcp_perf_logic_client_sets_handshake_and_rndtrip_only() {
-        let stats = create_test_stats(IpProto::Tcp);
+    fn test_tcp_txn_timing_client_source_reads_forward_accumulator() {
+        // Source is the client, so it sent the flow's first packet: requests are forward.
+        // The reverse accumulator holds idle gaps and must be ignored.
+        let stats = tcp_stats_with_txns((900, 3, 500, 7), (50_000, 2, 40_000, 99));
+
+        let timing = tcp_txn_timing(&stats, &SpanKind::Client).expect("timing");
+        assert_eq!(timing.latency_ns, 300);
+        assert_eq!(timing.latency_max_ns, 500);
+        assert_eq!(timing.jitter_ns, 7);
+        assert_eq!(timing.count, 3);
+    }
+
+    #[test]
+    fn test_tcp_txn_timing_server_source_reads_reverse_accumulator() {
+        // Source is the server (the flow was first seen mid-stream on a response), so the
+        // client's requests travel in the reverse direction.
+        let stats = tcp_stats_with_txns((50_000, 2, 40_000, 99), (900, 3, 500, 7));
+
+        let timing = tcp_txn_timing(&stats, &SpanKind::Server).expect("timing");
+        assert_eq!(timing.latency_ns, 300);
+        assert_eq!(timing.latency_max_ns, 500);
+        assert_eq!(timing.jitter_ns, 7);
+        assert_eq!(timing.count, 3);
+    }
+
+    #[test]
+    fn test_tcp_txn_timing_none_for_unknown_role_zero_count_and_non_tcp() {
+        let stats = tcp_stats_with_txns((900, 3, 500, 7), (900, 3, 500, 7));
+        assert_eq!(tcp_txn_timing(&stats, &SpanKind::Internal), None);
+
+        // Sum and jitter without a completed gap yield no timing (not a zero latency).
+        let stats = tcp_stats_with_txns((16, 0, 0, 1), (16, 0, 0, 1));
+        assert_eq!(tcp_txn_timing(&stats, &SpanKind::Client), None);
+        assert_eq!(tcp_txn_timing(&stats, &SpanKind::Server), None);
+
+        let mut udp = tcp_stats_with_txns((900, 3, 500, 7), (900, 3, 500, 7));
+        udp.protocol = IpProto::Udp;
+        assert_eq!(tcp_txn_timing(&udp, &SpanKind::Client), None);
+    }
+
+    #[test]
+    fn test_tcp_txn_timing_gates_svc_and_rndtrip_by_local_role() {
+        // Source is the client. Egress first packet: the local endpoint is the source
+        // (client), so the latency is exported as rndtrip. Ingress: the local endpoint is the
+        // server, so it is exported as svc. The timing itself does not change.
+        let stats = tcp_stats_with_txns((900, 3, 500, 7), (0, 0, 0, 0));
+        let timing = tcp_txn_timing(&stats, &SpanKind::Client).expect("timing");
+
+        let egress_local = local_role(&SpanKind::Client, mermin_common::Direction::Egress);
+        let ingress_local = local_role(&SpanKind::Client, mermin_common::Direction::Ingress);
+        assert_eq!(egress_local, SpanKind::Client);
+        assert_eq!(ingress_local, SpanKind::Server);
+        assert_eq!(timing.latency_ns, 300);
+    }
+
+    #[test]
+    fn test_tcp_handshake_attribute_independent_of_txn_timing() {
         let mut tcp_stats = create_test_tcp_stats(0x10);
         tcp_stats.tcp_syn_ns = 10;
         tcp_stats.tcp_syn_ack_ns = 15;
-        tcp_stats.tcp_txn_sum_ns = 9;
-        tcp_stats.tcp_txn_count = 3;
-        tcp_stats.tcp_jitter_avg_ns = 99;
-
-        let is_tcp = stats.protocol == IpProto::Tcp;
-        let is_server = false;
-        let is_client = true;
-
-        let flow_tcp_handshake_latency =
-            (is_tcp && tcp_stats.tcp_syn_ns != 0 && tcp_stats.tcp_syn_ack_ns != 0).then(|| {
-                TcpFlags::handshake_latency_from_stats(
-                    tcp_stats.tcp_syn_ns,
-                    tcp_stats.tcp_syn_ack_ns,
-                )
-            });
-        let flow_tcp_svc_latency =
-            (is_tcp && is_server && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-        let flow_tcp_rndtrip_latency =
-            (is_tcp && is_client && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-        let flow_tcp_rndtrip_jitter = (is_tcp && is_client && tcp_stats.tcp_txn_count > 0)
-            .then_some(tcp_stats.tcp_jitter_avg_ns as i64);
-
-        assert_eq!(flow_tcp_handshake_latency, Some(5));
-        assert_eq!(flow_tcp_svc_latency, None);
-        assert_eq!(flow_tcp_rndtrip_latency, Some(3));
-        assert_eq!(flow_tcp_rndtrip_jitter, Some(99));
-    }
-
-    #[test]
-    fn test_tcp_perf_logic_internal_sets_handshake_only() {
-        let stats = create_test_stats(IpProto::Tcp);
-        let mut tcp_stats = create_test_tcp_stats(0x10);
-        tcp_stats.tcp_syn_ns = 7;
-        tcp_stats.tcp_syn_ack_ns = 9;
-        tcp_stats.tcp_txn_sum_ns = 100;
-        tcp_stats.tcp_txn_count = 10;
-        tcp_stats.tcp_jitter_avg_ns = 500;
-
-        let is_tcp = stats.protocol == IpProto::Tcp;
-        let is_server = false;
-        let is_client = false;
-
-        let flow_tcp_handshake_latency =
-            (is_tcp && tcp_stats.tcp_syn_ns != 0 && tcp_stats.tcp_syn_ack_ns != 0).then(|| {
-                TcpFlags::handshake_latency_from_stats(
-                    tcp_stats.tcp_syn_ns,
-                    tcp_stats.tcp_syn_ack_ns,
-                )
-            });
-        let flow_tcp_svc_latency =
-            (is_tcp && is_server && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-        let flow_tcp_rndtrip_latency =
-            (is_tcp && is_client && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-
-        assert_eq!(flow_tcp_handshake_latency, Some(2));
-        assert_eq!(flow_tcp_svc_latency, None);
-        assert_eq!(flow_tcp_rndtrip_latency, None);
-    }
-
-    #[test]
-    fn test_tcp_perf_logic_txn_count_zero_returns_none_not_zero() {
-        let stats = create_test_stats(IpProto::Tcp);
-        let mut tcp_stats = create_test_tcp_stats(0x10);
-        tcp_stats.tcp_syn_ns = 1;
-        tcp_stats.tcp_syn_ack_ns = 2;
-        tcp_stats.tcp_txn_sum_ns = 16;
-        tcp_stats.tcp_txn_count = 0;
-        tcp_stats.tcp_jitter_avg_ns = 1;
-
-        let is_tcp = stats.protocol == IpProto::Tcp;
-        let is_server = true;
-        let is_client = true;
-
-        let flow_tcp_svc_latency =
-            (is_tcp && is_server && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-        let flow_tcp_rndtrip_latency =
-            (is_tcp && is_client && tcp_stats.tcp_txn_count > 0).then(|| {
-                TcpFlags::transaction_latency_from_stats(
-                    tcp_stats.tcp_txn_sum_ns,
-                    tcp_stats.tcp_txn_count,
-                )
-            });
-
-        assert_eq!(flow_tcp_svc_latency, None);
-        assert_eq!(flow_tcp_rndtrip_latency, None);
+        assert_eq!(
+            TcpFlags::handshake_latency_from_stats(tcp_stats.tcp_syn_ns, tcp_stats.tcp_syn_ack_ns),
+            5
+        );
+        assert_eq!(tcp_txn_timing(&tcp_stats, &SpanKind::Client), None);
     }
 
     #[test]
@@ -2667,95 +2646,6 @@ mod tests {
             Some(FlowEndReason::IdleTimeout)
         );
     }
-
-    #[test]
-    fn test_tcp_perf_mapping_client() {
-        let mut tcp_stats = create_test_tcp_stats(0);
-        tcp_stats.tcp_syn_ns = 100;
-        tcp_stats.tcp_syn_ack_ns = 150;
-        tcp_stats.tcp_txn_sum_ns = 1000;
-        tcp_stats.tcp_txn_count = 1;
-        tcp_stats.tcp_jitter_avg_ns = 50;
-
-        let is_tcp = true;
-        let is_server = false;
-        let is_client = true;
-
-        // Simulate the mapping logic in create_flow_span
-        let handshake = (is_tcp && tcp_stats.tcp_syn_ns != 0 && tcp_stats.tcp_syn_ack_ns != 0)
-            .then(|| {
-                TcpFlags::handshake_latency_from_stats(
-                    tcp_stats.tcp_syn_ns,
-                    tcp_stats.tcp_syn_ack_ns,
-                )
-            });
-
-        let svc_latency = (is_tcp && is_server && tcp_stats.tcp_txn_count > 0).then(|| {
-            TcpFlags::transaction_latency_from_stats(
-                tcp_stats.tcp_txn_sum_ns,
-                tcp_stats.tcp_txn_count,
-            )
-        });
-
-        let rndtrip_latency = (is_tcp && is_client && tcp_stats.tcp_txn_count > 0).then(|| {
-            TcpFlags::transaction_latency_from_stats(
-                tcp_stats.tcp_txn_sum_ns,
-                tcp_stats.tcp_txn_count,
-            )
-        });
-
-        assert_eq!(handshake, Some(50));
-        assert_eq!(svc_latency, None, "Client should not have Service Latency");
-        assert_eq!(
-            rndtrip_latency,
-            Some(1000),
-            "Client should have Round-Trip Latency"
-        );
-    }
-
-    #[test]
-    fn test_tcp_perf_mapping_server() {
-        let mut tcp_stats = create_test_tcp_stats(0);
-        tcp_stats.tcp_txn_sum_ns = 2000;
-        tcp_stats.tcp_txn_count = 2;
-
-        let is_tcp = true;
-        let is_server = true;
-        let is_client = false;
-
-        let svc_latency = (is_tcp && is_server && tcp_stats.tcp_txn_count > 0).then(|| {
-            TcpFlags::transaction_latency_from_stats(
-                tcp_stats.tcp_txn_sum_ns,
-                tcp_stats.tcp_txn_count,
-            )
-        });
-
-        let rndtrip_latency = (is_tcp && is_client && tcp_stats.tcp_txn_count > 0).then(|| {
-            TcpFlags::transaction_latency_from_stats(
-                tcp_stats.tcp_txn_sum_ns,
-                tcp_stats.tcp_txn_count,
-            )
-        });
-
-        assert_eq!(
-            svc_latency,
-            Some(1000),
-            "Server should have Service Latency (Sum/Count)"
-        );
-        assert_eq!(
-            rndtrip_latency, None,
-            "Server should not have Round-Trip Latency"
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // record_flow refactor: metadata reset moved into the first lock hold
-    // -------------------------------------------------------------------------
-
-    // FlowStats is #[derive(Copy)], so `let mut reset_stats = stats` produces an
-    // independent stack copy. The tests below prove that the metadata fields
-    // zeroed in reset_stats do not affect the original `stats` binding used for
-    // all delta computation and attribute updates.
 
     #[test]
     fn record_flow_reset_stats_is_independent_copy_of_stats() {
