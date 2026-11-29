@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     filter::source::PacketFilter,
-    ip::{Error, flow_key_to_ip_addrs},
+    ip::{Error, flow_key_to_ip_addrs, flow_stats_to_ip_addrs},
     metrics::{
         self,
         ebpf::{EbpfMapName, EbpfMapOperation, EbpfMapStatus, map_entry_not_found},
@@ -43,7 +43,7 @@ use crate::{
     runtime::{conf::Conf, memory::ShrinkPolicy},
     span::{
         community_id::CommunityIdGenerator,
-        direction::{DirectionInferrer, FlowDirection},
+        direction::{DirectionInferrer, FlowDirection, local_role},
         ebpf_guard::EbpfFlowGuard,
         flow::{FlowEndReason, FlowSpan, SpanAttributes},
         opts::SpanOptions,
@@ -708,6 +708,7 @@ impl FlowWorker {
         }
 
         // TODO: Skip tunneled flow processing for now - untested and needs refactoring
+        // Note: these are the normalized map-key IPs (lower IP first), not source/destination.
         debug!(
             event.name = "tunneled_flow.skipped",
             worker.id = self.worker_id,
@@ -910,14 +911,19 @@ impl FlowWorker {
             .load()
             .get(&stats.ifindex)
             .map(|s| Arc::from(s.as_str()));
-        let (src_addr, dst_addr) = flow_key_to_ip_addrs(flow_key)?;
+        // source.* and destination.* are the flow's first packet as recorded in the stats
+        // (source.* sent it). The flow key is normalized (lower IP first) and is only used
+        // for map lookups and the Community ID.
+        let (src_addr, dst_addr) = flow_stats_to_ip_addrs(stats)?;
         let timeout = self.calculate_timeout(stats);
-        let span_kind = self
-            .direction_inferrer
-            .infer_from_stats(flow_key, stats)
-            .await;
-        let is_server = span_kind == SpanKind::Server;
-        let is_client = span_kind == SpanKind::Client;
+        // Span kind and flow.direction are the observer's inferred direction of the
+        // connection, expressed relative to source.*. The latency
+        // attributes below depend on the local role instead, so they are gated
+        // on the role of the endpoint on the local side of the capture hook.
+        let span_kind = self.direction_inferrer.infer_from_stats(stats).await;
+        let local_kind = local_role(&span_kind, stats.direction);
+        let is_server = local_kind == SpanKind::Server;
+        let is_client = local_kind == SpanKind::Client;
 
         let flow_direction = FlowDirection::from(span_kind.clone());
 
@@ -934,10 +940,10 @@ impl FlowWorker {
 
                 source_address: src_addr,
                 source_address_str: Arc::from(src_addr.to_string()),
-                source_port: flow_key.src_port,
+                source_port: stats.src_port,
                 destination_address: dst_addr,
                 destination_address_str: Arc::from(dst_addr.to_string()),
-                destination_port: flow_key.dst_port,
+                destination_port: stats.dst_port,
 
                 network_transport: flow_key.protocol,
                 network_type: stats.ether_type,
@@ -1746,9 +1752,6 @@ async fn record_flow(
             .inc();
     }
 
-    let is_server = flow_span.span_kind == SpanKind::Server;
-    let is_client = flow_span.span_kind == SpanKind::Client;
-
     if is_tcp {
         if flow_span.attributes.flow_tcp_handshake_latency.is_none()
             && stats.tcp_syn_ns != 0
@@ -1765,6 +1768,14 @@ async fn record_flow(
                 stats.tcp_txn_count,
             ));
             let current_jitter = Some(stats.tcp_jitter_avg_ns as i64);
+
+            // Latency attributes depend on the local role, so gate them on the local
+            // role rather than the source's role (which `span_kind` carries).
+            // `stats.direction` is the first packet's hook and is set once when the
+            // flow is created.
+            let local_kind = local_role(&flow_span.span_kind, stats.direction);
+            let is_server = local_kind == SpanKind::Server;
+            let is_client = local_kind == SpanKind::Client;
 
             if is_server {
                 let attrs = flow_span.attrs_mut();

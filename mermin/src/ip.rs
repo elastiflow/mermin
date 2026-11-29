@@ -5,7 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use mermin_common::{FlowKey, IpVersion};
+use mermin_common::{FlowKey, FlowStats, IpVersion};
 
 /// Resolve IP addresses from raw byte arrays based on the provided IP address type.
 #[allow(dead_code)]
@@ -31,21 +31,40 @@ pub fn resolve_addrs(
     }
 }
 
-/// Convert FlowKey IPs to IpAddr for Community ID generation.
-pub fn flow_key_to_ip_addrs(key: &FlowKey) -> Result<(IpAddr, IpAddr), Error> {
-    match key.ip_version {
+/// Convert the 16-byte IP arrays used by eBPF structs into `IpAddr`s.
+///
+/// IPv4 addresses occupy the first four bytes (zero-padded).
+fn ip_arrays_to_addrs(
+    ip_version: IpVersion,
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+) -> Result<(IpAddr, IpAddr), Error> {
+    match ip_version {
         IpVersion::V4 => {
-            let src = Ipv4Addr::new(key.src_ip[0], key.src_ip[1], key.src_ip[2], key.src_ip[3]);
-            let dst = Ipv4Addr::new(key.dst_ip[0], key.dst_ip[1], key.dst_ip[2], key.dst_ip[3]);
+            let src = Ipv4Addr::new(src_ip[0], src_ip[1], src_ip[2], src_ip[3]);
+            let dst = Ipv4Addr::new(dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]);
             Ok((IpAddr::V4(src), IpAddr::V4(dst)))
         }
-        IpVersion::V6 => {
-            let src = Ipv6Addr::from(key.src_ip);
-            let dst = Ipv6Addr::from(key.dst_ip);
-            Ok((IpAddr::V6(src), IpAddr::V6(dst)))
-        }
+        IpVersion::V6 => Ok((
+            IpAddr::V6(Ipv6Addr::from(src_ip)),
+            IpAddr::V6(Ipv6Addr::from(dst_ip)),
+        )),
         _ => Err(Error::UnknownIpAddrType),
     }
+}
+
+/// Convert FlowKey IPs to IpAddr for Community ID generation.
+///
+/// The key is normalized (the lower endpoint is `src`), so this does not give the
+/// flow's first-packet orientation. Use [`flow_stats_to_ip_addrs`] for that.
+pub fn flow_key_to_ip_addrs(key: &FlowKey) -> Result<(IpAddr, IpAddr), Error> {
+    ip_arrays_to_addrs(key.ip_version, key.src_ip, key.dst_ip)
+}
+
+/// Convert the first packet's source and destination IPs stored in `FlowStats` to
+/// `IpAddr`s. These are the addresses exported as `source.*` and `destination.*`.
+pub fn flow_stats_to_ip_addrs(stats: &FlowStats) -> Result<(IpAddr, IpAddr), Error> {
+    ip_arrays_to_addrs(stats.ip_version, stats.src_ip, stats.dst_ip)
 }
 
 /// Custom error type for router operations
@@ -110,6 +129,24 @@ mod tests {
             IpAddr::V6(addr) => assert!(addr.to_string().starts_with("2001:db8")),
             _ => panic!("Expected IPv6 address"),
         }
+    }
+
+    #[test]
+    fn test_ip_arrays_to_addrs_keeps_orientation() {
+        // The helper must not reorder endpoints: the first argument stays the source.
+        let mut higher = [0u8; 16];
+        higher[..4].copy_from_slice(&[10, 0, 0, 2]);
+        let mut lower = [0u8; 16];
+        lower[..4].copy_from_slice(&[10, 0, 0, 1]);
+
+        let (src, dst) = super::ip_arrays_to_addrs(IpVersion::V4, higher, lower).unwrap();
+        assert_eq!(src, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(dst, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+
+        assert_eq!(
+            super::ip_arrays_to_addrs(IpVersion::Unknown, higher, lower).unwrap_err(),
+            Error::UnknownIpAddrType
+        );
     }
 
     #[test]

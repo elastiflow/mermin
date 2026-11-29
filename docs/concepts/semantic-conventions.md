@@ -15,26 +15,28 @@ Each network flow record is represented as a single OpenTelemetry **Span**. This
 - **Span Name**: To clearly distinguish flow spans from application spans, the name SHOULD follow the format `flow_<network.type>_<network.transport>`. For example, a typical TCP flow over IPv4 would be named `flow_ipv4_tcp`.
 - **Span Kind**: The Span Kind MUST be `CLIENT`, `SERVER`, or `INTERNAL`. Using `CLIENT` or `SERVER` provides crucial directional context that the generic `INTERNAL` kind lacks,
    eliminating the need for separate attributes like `flow.initiator: source/destination` or `flow.biflow_direction: initiator/reverseInitiator`.
-  - `CLIENT`: Represents the perspective of the connection initiator. An agent infers this when observing an outbound connection that originates from an ephemeral (non-listening) port or through protocol-specific logic.
-    - **Example (TCP)**: A host sends a packet from an ephemeral source port (e.g., 54211) to a destination service port (e.g., 443).
-    - **Example (ICMP)**: A host sends an ICMP "Echo Request" packet.
-    - **Example (loopback)**: A host sends a packet *to* one of its own listening ports (egress direction) — the sender is the client even though a local listening port is involved.
-  - `SERVER`: Represents the perspective of the connection receiver. An agent infers this when a local process is actively listening on the matched port **and** the flow direction confirms the agent is on the receiving side of the connection.
-    - **Example (TCP)**: An inbound packet arrives at a listening port (e.g., 443); or an outbound packet departs *from* a listening port as a server response.
-    - **Example (ICMP)**: A host sends an ICMP "Echo Reply" packet.
+  The Span Kind is the observer's inferred direction of the connection, expressed relative to the **`source.*`** endpoint. `source.*` is the endpoint that sent the first packet the observer saw for the flow, so the observer works out who initiated the connection and then reports whether `source.*` is the initiator (`CLIENT`) or the responder (`SERVER`). `source.*` is therefore not a fixed endpoint of a conversation (use `flow.community_id` to correlate records of the same conversation). The observer does not need to be an endpoint of the flow (for example, it may be a switch).
+  - `CLIENT`: The observer inferred that `source.*` is the connection initiator. It infers this from evidence about who sent the flow's first packet, such as a packet from an ephemeral (non-listening) port or protocol-specific logic.
+    - **Example (TCP)**: `source.*` sends a packet from an ephemeral port (e.g., 54211) to a service port (e.g., 443), or the first packet seen is a SYN sent by `source.*`.
+    - **Example (ICMP)**: `source.*` sends an ICMP "Echo Request" packet.
+  - `SERVER`: The observer inferred that `source.*` is the connection receiver (responder). It infers this from evidence about who sent the flow's first packet, such as a packet sent *from* a listening port or a SYN-ACK.
+    - **Example (TCP)**: `source.*` sends a packet from a well-known service port (e.g., 443) to an ephemeral port, or the first packet seen is a SYN-ACK sent by `source.*`.
+    - **Example (ICMP)**: `source.*` sends an ICMP "Echo Reply" packet.
   - `INTERNAL`: Used as a fallback when the client/server relationship cannot be determined.
 
 ### Flow Direction
 
 While Span Kind provides directional context for traces, metrics do not carry Span Kind. To enable consistent direction signaling across all OpenTelemetry signals (traces, metrics, and logs), this convention defines the `flow.direction` attribute.
 
-The values mirror [IPFIX biflow](https://datatracker.ietf.org/doc/html/rfc5103) concepts:
+The values mirror the IPFIX biflow concepts of [RFC 5103](https://datatracker.ietf.org/doc/html/rfc5103). As in RFC 5103 section 2, the Biflow Source (`source.*`) is the endpoint that sent the flow's first packet, the forward direction is the packets sent by `source.*`, and the reverse direction is the packets sent by `destination.*`. `flow.direction` says how the observer's initiator estimate relates to `source.*`, like the `biflowDirection` Information Element (RFC 5103 section 6.3):
 
-| Value     | Description                                                                                                                 |
-|-----------|-----------------------------------------------------------------------------------------------------------------------------|
-| `forward` | The flow record describes traffic in the forward direction — from the connection initiator to the responder (client → server) |
-| `reverse` | The flow record describes traffic in the reverse direction — from the responder back to the initiator (server → client)       |
-| `unknown` | The direction could not be reliably determined                                                                              |
+| Value     | IPFIX `biflowDirection` | Description                                                                                                                                  |
+|-----------|-------------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
+| `forward` | `initiator`             | The observer inferred that `source.*` is the connection initiator (client), so `source.*` → `destination.*` is client → server               |
+| `reverse` | `reverseInitiator`      | The observer inferred that `destination.*` is the connection initiator, so `source.*` is the responder. For example, the first packet seen was a SYN-ACK |
+| `unknown` | `arbitrary`             | The initiator could not be determined. `source.*` is still the source of the first packet, and stays so for the lifetime of the flow             |
+
+The `perimeter` method of RFC 5103 section 5.2 is not used.
 
 The `flow.direction` attribute MUST be consistent with the Span Kind when both are present:
 
@@ -63,7 +65,7 @@ To ensure clarity, this convention uses and defines specific attribute namespace
 - **`tunnel.*`**: Describes tunneling protocols and encapsulation metadata (e.g., tunnel.type, tunnel.id). This is always the outer-most tunnel or encapsulation.
 - **`process.*` / `container.*`**: Existing OTel namespaces used to identify the host process or container associated with the flow's socket.
 
-> **Note on `client.*` / `server.*`**: This convention intentionally omits the standard OTel `client.*` / `server.*` attributes. Flow telemetry is symmetric and observed by a third party — the source and destination of a packet are well-defined by `source.*` and `destination.*`, and the observer's role is captured by Span Kind. Attempting to resolve which endpoint is the "client" or "server" is opportunistic at best and counter-intuitive to how network flow data (NetFlow, IPFIX, eBPF) is typically consumed. Users should treat `source.*` / `destination.*` as the canonical endpoint identifiers.
+> **Note on `client.*` / `server.*`**: This convention intentionally omits the standard OTel `client.*` / `server.*` attributes. Flow telemetry is symmetric and observed by a third party — the source and destination of a packet are well-defined by `source.*` and `destination.*`, and the observer's inferred direction of the connection, i.e. whether `source.*` is the initiator or the responder, is captured by Span Kind and `flow.direction`. Attempting to resolve which endpoint is the "client" or "server" is opportunistic at best and counter-intuitive to how network flow data (NetFlow, IPFIX, eBPF) is typically consumed. Users should treat `source.*` / `destination.*` as the canonical endpoint identifiers.
 
 The `flow.*` namespace is critical for creating a clear semantic distinction. It separates attributes of a flow — a dynamic conversation between two endpoints over time — from attributes of a network entity, like a physical interface,
 whose properties are generally static. Overloading the existing network.\* namespace with dynamic flow concepts would create ambiguity.

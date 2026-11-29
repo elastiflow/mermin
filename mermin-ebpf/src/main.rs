@@ -8,7 +8,7 @@
 //!
 //! This eBPF program attaches to network interfaces via TC (Traffic Control) and performs:
 //! - **Flow Key Extraction**: Parses Ethernet, IP, and L4 headers to extract 5-tuple (src IP, dst IP, src port, dst port, protocol)
-//! - **Bidirectional Aggregation**: Normalizes flow keys for bidirectional flow tracking (compatible with Community ID)
+//! - **Bidirectional Aggregation**: Normalizes flow keys for bidirectional flow tracking (compatible with Community ID). The normalized key only selects the map entry; the first packet's orientation is kept in `FlowStats` and defines the forward direction and `source.*`
 //! - **Metadata Collection**: Captures MACs, DSCP, ECN, TTL, TCP flags, ICMP type/code from first packet
 //! - **Statistics Tracking**: Counts packets/bytes per direction, timestamps (first/last seen)
 //! - **Event Notification**: Signals userspace about new flows via ring buffer with unparsed packet data for deep inspection
@@ -46,7 +46,7 @@
 //! │  eBPF TC Classifier (mermin_flow_ingress / mermin_flow_egress)  │
 //! │                                                                 │
 //! │  1. Parse minimal flow key (Eth + IP + L4)                      │
-//! │  2. Normalize (src < dst) for bidirectional aggregation         │
+//! │  2. Normalize key (map lookup only; FlowStats keeps 1st pkt dir)│
 //! │  3. Lookup/create flow in FLOW_STATS map                        │
 //! │  4. Update forward/reverse packet/byte counters                 │
 //! │  5. Signal userspace if new flow                                │
@@ -654,8 +654,9 @@ fn try_flow_stats(ctx: &TcContext, direction: Direction) -> Result<i32, EbpfErro
         let parsed_offset = parse_metadata(ctx, stats, l4_offset)?;
 
         // Capture metadata for the initial packet's direction
-        // During initial creation, stats.src_ip/dst_ip match flow_key (since we just set them),
-        // so the packet is in forward direction relative to the normalized key
+        // The creating packet defines the flow's forward direction: stats.src_ip/dst_ip were
+        // just set from this packet's (un-normalized) key, so it is forward by definition.
+        // The normalized key only selects the map entry and does not define "forward".
         capture_direction_metadata(ctx, stats, eth_type, l4_offset, true)?;
         stats.forward_metadata_seen = 1;
         stats.reverse_metadata_seen = 0;
@@ -696,10 +697,10 @@ fn try_flow_stats(ctx: &TcContext, direction: Direction) -> Result<i32, EbpfErro
         stats.last_seen_ns = timestamp;
 
         // Determine packet direction relative to the creating packet.
-        // stats.src_ip holds the creating packet's source IP. Comparing src alone
-        // is sufficient — if src matches we're going in the same direction, and
-        // if src doesn't match then src must equal stats.dst_ip (reverse direction).
-        let is_forward = flow_key.src_ip == stats.src_ip;
+        // stats.src_ip/src_port hold the creating packet's (un-normalized) source. The source
+        // IP decides; ports are only compared when both endpoints share an IP (loopback), so
+        // reverse packets are still counted there. `flow_key` is the raw, un-normalized key.
+        let is_forward = stats.is_first_packet_direction(flow_key);
         if is_forward {
             stats.packets += 1;
             stats.bytes = stats.bytes.saturating_add(ctx.len() as u64);
