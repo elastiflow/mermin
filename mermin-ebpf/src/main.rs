@@ -127,11 +127,11 @@ const FLOW_EVENT_PACKET_DATA_SIZE: usize = 192;
 /// Configurable in config.hcl:
 ///   pipeline {
 ///     flow_capture {
-///       flow_stats_capacity = 500000  # For high-traffic (500K flows, ~116 MB)
+///       flow_stats_capacity = 500000  # For high-traffic (500K flows, ~155 MB)
 ///     }
 ///   }
 ///
-/// Memory calculation: flows × ~310 bytes (FlowStats: 192 + FlowKey: 58 + BPF overhead: ~58)
+/// Memory calculation: flows × ~310 bytes (FlowStats: 232 + FlowKey: 40 aligned + htab_elem overhead: ~38)
 #[cfg(not(feature = "test"))]
 const MAX_FLOWS: u32 = 10_000_000; // Upper bound, overridden at runtime
 #[cfg(not(feature = "test"))]
@@ -169,7 +169,7 @@ const LOG_BUF_SIZE_BYTES: u32 = 4 * 1024;
 static mut LOG_EVENTS: RingBuf = RingBuf::with_byte_size(LOG_BUF_SIZE_BYTES, 0);
 
 // Per-CPU scratch space for FlowStats initialization
-// Used to avoid stack overflow (FlowStats is 192 bytes, eBPF stack limit is 512 bytes)
+// Used to avoid stack overflow (FlowStats is 232 bytes, eBPF stack limit is 512 bytes)
 #[cfg(not(feature = "test"))]
 #[map]
 static mut FLOW_STATS_SCRATCH: PerCpuArray<FlowStats> = PerCpuArray::with_max_entries(1, 0);
@@ -555,6 +555,13 @@ fn update_tcp_timing(
 
     if is_syn && !is_ack {
         stats.tcp_syn_ns = timestamp;
+        if stats.tcp_syn_sender == FlowStats::TCP_SYN_SENDER_NONE {
+            stats.tcp_syn_sender = if is_forward {
+                FlowStats::TCP_SYN_SENDER_FORWARD
+            } else {
+                FlowStats::TCP_SYN_SENDER_REVERSE
+            };
+        }
     } else if is_syn && is_ack {
         stats.tcp_syn_ack_ns = timestamp;
     }
@@ -563,40 +570,85 @@ fn update_tcp_timing(
         return;
     }
 
-    let (current_ts, peer_ts) = if is_forward {
-        (
-            &mut stats.tcp_last_payload_fwd_ns,
-            &mut stats.tcp_last_payload_rev_ns,
-        )
-    } else {
-        (
-            &mut stats.tcp_last_payload_rev_ns,
-            &mut stats.tcp_last_payload_fwd_ns,
-        )
-    };
+    // A payload packet closes a gap when the opposite direction has a pending payload
+    // timestamp. The gap is recorded in the accumulator named for the *earlier* packet's
+    // direction, so gaps that start with a request and gaps that start with a response
+    // never mix: `fwd` holds forward-to-reverse gaps, `rev` holds reverse-to-forward gaps.
+    // Userspace reads the accumulator whose earlier packet is the client's request.
+    if is_forward {
+        // Earlier packet was reverse, this packet is forward: a reverse-to-forward gap.
+        if stats.tcp_last_payload_rev_ns != 0 {
+            let delta = timestamp.saturating_sub(stats.tcp_last_payload_rev_ns);
+            let has_prev_gap = stats.tcp_txn_rev_count > 0;
+            stats.tcp_txn_rev_sum_ns = stats.tcp_txn_rev_sum_ns.saturating_add(delta);
+            stats.tcp_txn_rev_count = stats.tcp_txn_rev_count.saturating_add(1);
+            if delta > stats.tcp_txn_rev_max_ns {
+                stats.tcp_txn_rev_max_ns = delta;
+            }
+            stats.tcp_jitter_rev_ns = next_jitter(
+                stats.tcp_jitter_rev_ns,
+                has_prev_gap,
+                stats.tcp_prev_rev_gap_ns,
+                delta,
+            );
+            stats.tcp_prev_rev_gap_ns = clamp_gap(delta);
 
-    if *peer_ts != 0 {
-        let delta = timestamp.saturating_sub(*peer_ts);
-        stats.tcp_txn_sum_ns += delta;
-        stats.tcp_txn_count += 1;
-
-        // Reset the peer timestamp so this "response" doesn't trigger
-        // a delta for the next packet in this same direction.
-        *peer_ts = 0;
-
-        // Calculate the moving average of the jitter following RFC 1889/3550
-        // Formula: J = J + (|D| - J) / 16
-        // Clamp delta to u32::MAX to avoid truncation on high-latency connections
-        let current_sample = delta.min(u32::MAX as u64) as u32;
-        if current_sample > stats.tcp_jitter_avg_ns {
-            stats.tcp_jitter_avg_ns += (current_sample - stats.tcp_jitter_avg_ns) / 16;
-        } else {
-            stats.tcp_jitter_avg_ns -= (stats.tcp_jitter_avg_ns - current_sample) / 16;
+            // Clear the pending timestamp so further packets of the same burst (for example
+            // the remaining segments of a multi-segment message) do not close another gap.
+            stats.tcp_last_payload_rev_ns = 0;
         }
-    }
+        stats.tcp_last_payload_fwd_ns = timestamp;
+    } else {
+        // Earlier packet was forward, this packet is reverse: a forward-to-reverse gap.
+        if stats.tcp_last_payload_fwd_ns != 0 {
+            let delta = timestamp.saturating_sub(stats.tcp_last_payload_fwd_ns);
+            let has_prev_gap = stats.tcp_txn_fwd_count > 0;
+            stats.tcp_txn_fwd_sum_ns = stats.tcp_txn_fwd_sum_ns.saturating_add(delta);
+            stats.tcp_txn_fwd_count = stats.tcp_txn_fwd_count.saturating_add(1);
+            if delta > stats.tcp_txn_fwd_max_ns {
+                stats.tcp_txn_fwd_max_ns = delta;
+            }
+            stats.tcp_jitter_fwd_ns = next_jitter(
+                stats.tcp_jitter_fwd_ns,
+                has_prev_gap,
+                stats.tcp_prev_fwd_gap_ns,
+                delta,
+            );
+            stats.tcp_prev_fwd_gap_ns = clamp_gap(delta);
 
-    // Update the timestamp for the current direction to act as a "Request" for the next peer packet
-    *current_ts = timestamp;
+            stats.tcp_last_payload_fwd_ns = 0;
+        }
+        stats.tcp_last_payload_rev_ns = timestamp;
+    }
+}
+
+/// Clamp a gap to `u32::MAX` nanoseconds (about 4.29 s) for the 32-bit jitter state.
+#[inline(always)]
+fn clamp_gap(delta: u64) -> u32 {
+    delta.min(u32::MAX as u64) as u32
+}
+
+/// Next smoothed jitter value for a new gap `delta`, given the previous gap.
+///
+/// Follows the RFC 3550 interarrival jitter estimator `J = J + (|D| - J) / 16`, where `D`
+/// is the difference between consecutive gaps (`|delta - prev_gap|`) and not the gap itself.
+/// A flow with a constant gap therefore has a jitter that stays near 0. The first gap has
+/// no predecessor (`has_prev_gap` is false) and does not contribute a sample. This is
+/// tracked explicitly rather than with `prev_gap == 0`, since a real gap can be 0 ns.
+/// Gaps are clamped to `u32::MAX` ns (about 4.3 s) for the 32-bit jitter state, so jitter
+/// under-reports for responses slower than that; the mean and max are not clamped.
+#[inline(always)]
+fn next_jitter(jitter: u32, has_prev_gap: bool, prev_gap: u32, delta: u64) -> u32 {
+    if !has_prev_gap {
+        return jitter;
+    }
+    let current = clamp_gap(delta);
+    let diff = current.abs_diff(prev_gap);
+    if diff > jitter {
+        jitter + (diff - jitter) / 16
+    } else {
+        jitter - (jitter - diff) / 16
+    }
 }
 
 #[cfg(not(feature = "test"))]
@@ -1434,14 +1486,21 @@ mod tests {
             tcp_syn_ack_ns: 0,
             tcp_last_payload_fwd_ns: 0,
             tcp_last_payload_rev_ns: 0,
-            tcp_txn_sum_ns: 0,
+            tcp_txn_fwd_sum_ns: 0,
+            tcp_txn_rev_sum_ns: 0,
+            tcp_txn_fwd_max_ns: 0,
+            tcp_txn_rev_max_ns: 0,
             src_ip: [0; 16],
             dst_ip: [0; 16],
             ifindex: 0,
             ip_flow_label: 0,
             reverse_ip_flow_label: 0,
-            tcp_txn_count: 0,
-            tcp_jitter_avg_ns: 0,
+            tcp_txn_fwd_count: 0,
+            tcp_txn_rev_count: 0,
+            tcp_jitter_fwd_ns: 0,
+            tcp_jitter_rev_ns: 0,
+            tcp_prev_fwd_gap_ns: 0,
+            tcp_prev_rev_gap_ns: 0,
             ether_type,
             src_port: 0,
             dst_port: 0,
@@ -1461,6 +1520,7 @@ mod tests {
             tcp_state: ConnectionState::default(),
             forward_tcp_flags: 0,
             reverse_tcp_flags: 0,
+            tcp_syn_sender: 0,
             icmp_type: 0,
             icmp_code: 0,
             reverse_icmp_type: 0,
@@ -1978,54 +2038,190 @@ mod tests {
 
         // --------------------------------------------------------------------
         // Payload timing:
-        // - forward payload sets tcp_last_payload_fwd_ns
-        // - reverse payload sets tcp_last_payload_rev_ns
-        // - if there was a forward payload timestamp, reverse computes delta, updates sum/count,
-        //   resets tcp_last_payload_fwd_ns to 0, and updates jitter avg.
+        // - a payload packet closes a gap only when the opposite direction has a pending
+        //   payload timestamp
+        // - the gap is recorded in the accumulator named for the earlier packet's direction
+        //   (fwd = forward-to-reverse, rev = reverse-to-forward), then the pending timestamp
+        //   is cleared
         // --------------------------------------------------------------------
 
+        // Request (forward payload): nothing to close yet.
         update_tcp_timing(&mut stats, true, true, FlowStats::TCP_FLAG_ACK, 2_000);
         assert_eq!(stats.tcp_last_payload_fwd_ns, 2_000);
         assert_eq!(stats.tcp_last_payload_rev_ns, 0);
-        assert_eq!(stats.tcp_txn_sum_ns, 0);
-        assert_eq!(stats.tcp_txn_count, 0);
-        assert_eq!(stats.tcp_jitter_avg_ns, 0);
+        assert_eq!(stats.tcp_txn_fwd_count, 0);
+        assert_eq!(stats.tcp_txn_rev_count, 0);
 
-        // Reverse payload closes the "transaction": delta=100, sum+=100, count+=1, fwd_ts reset to 0.
+        // Response (reverse payload): a forward-to-reverse gap of 100.
         update_tcp_timing(&mut stats, false, true, FlowStats::TCP_FLAG_ACK, 2_100);
         assert_eq!(stats.tcp_last_payload_rev_ns, 2_100);
-        assert_eq!(stats.tcp_txn_sum_ns, 100);
-        assert_eq!(stats.tcp_txn_count, 1);
         assert_eq!(stats.tcp_last_payload_fwd_ns, 0);
-        assert_eq!(stats.tcp_jitter_avg_ns, 6);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, 100);
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
+        assert_eq!(stats.tcp_txn_fwd_max_ns, 100);
+        // The first gap has no predecessor, so it contributes no jitter sample.
+        assert_eq!(stats.tcp_jitter_fwd_ns, 0);
+        assert_eq!(stats.tcp_prev_fwd_gap_ns, 100);
+        assert_eq!(stats.tcp_txn_rev_count, 0);
 
-        // Another forward payload starts a new pair.
+        // Idle gap, then the next request: a reverse-to-forward gap of 900. It lands in the
+        // rev accumulator and does not touch the request-to-response accumulator.
         update_tcp_timing(&mut stats, true, true, FlowStats::TCP_FLAG_ACK, 3_000);
         assert_eq!(stats.tcp_last_payload_fwd_ns, 3_000);
+        assert_eq!(stats.tcp_last_payload_rev_ns, 0);
+        assert_eq!(stats.tcp_txn_rev_sum_ns, 900);
+        assert_eq!(stats.tcp_txn_rev_count, 1);
+        assert_eq!(stats.tcp_txn_rev_max_ns, 900);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, 100);
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
 
-        // Reverse payload delta=116 -> sum=1116, count=3, jitter: J=61 + |116-61|/16 = 61 + 3 = 64
+        // Second response: gap 116. Mean of forward-to-reverse gaps is (100 + 116) / 2.
+        // Jitter: J = 0 + (|116 - 100| - 0) / 16 = 1.
         update_tcp_timing(&mut stats, false, true, FlowStats::TCP_FLAG_ACK, 3_116);
-        assert_eq!(stats.tcp_txn_sum_ns, 1116);
-        assert_eq!(stats.tcp_txn_count, 3);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, 216);
+        assert_eq!(stats.tcp_txn_fwd_count, 2);
+        assert_eq!(stats.tcp_txn_fwd_max_ns, 116);
+        assert_eq!(stats.tcp_jitter_fwd_ns, 1);
         assert_eq!(stats.tcp_last_payload_fwd_ns, 0);
-        assert_eq!(stats.tcp_jitter_avg_ns, 64);
 
         // - payload_len == 0 should not touch payload timestamps / txn counters
-        // - saturating_sub: if reverse timestamp < forward timestamp, delta becomes 0
-        let snap_sum = stats.tcp_txn_sum_ns;
-        let snap_cnt = stats.tcp_txn_count;
-        let snap_jit = stats.tcp_jitter_avg_ns;
-        let snap_fwd = stats.tcp_last_payload_fwd_ns;
-        let snap_rev = stats.tcp_last_payload_rev_ns;
+        let snap = stats;
 
         update_tcp_timing(&mut stats, true, false, FlowStats::TCP_FLAG_ACK, 9_999);
         update_tcp_timing(&mut stats, false, false, FlowStats::TCP_FLAG_ACK, 9_999);
 
-        assert_eq!(stats.tcp_txn_sum_ns, snap_sum);
-        assert_eq!(stats.tcp_txn_count, snap_cnt);
-        assert_eq!(stats.tcp_jitter_avg_ns, snap_jit);
-        assert_eq!(stats.tcp_last_payload_fwd_ns, snap_fwd);
-        assert_eq!(stats.tcp_last_payload_rev_ns, snap_rev);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, snap.tcp_txn_fwd_sum_ns);
+        assert_eq!(stats.tcp_txn_fwd_count, snap.tcp_txn_fwd_count);
+        assert_eq!(stats.tcp_txn_rev_sum_ns, snap.tcp_txn_rev_sum_ns);
+        assert_eq!(stats.tcp_txn_rev_count, snap.tcp_txn_rev_count);
+        assert_eq!(stats.tcp_jitter_fwd_ns, snap.tcp_jitter_fwd_ns);
+        assert_eq!(stats.tcp_last_payload_fwd_ns, snap.tcp_last_payload_fwd_ns);
+        assert_eq!(stats.tcp_last_payload_rev_ns, snap.tcp_last_payload_rev_ns);
+    }
+
+    #[test]
+    fn test_tcp_timing_excludes_idle_gap_from_request_response_mean() {
+        // Client request/response pairs of 100 ns separated by 10 s of idle time. The
+        // forward-to-reverse mean must stay at 100 ns and not be dragged up by the idle time.
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+        let idle = 10_000_000_000u64;
+        let mut t = 1_000u64;
+
+        for _ in 0..5 {
+            update_tcp_timing(&mut stats, true, true, ack, t);
+            update_tcp_timing(&mut stats, false, true, ack, t + 100);
+            t += 100 + idle;
+        }
+
+        assert_eq!(stats.tcp_txn_fwd_count, 5);
+        assert_eq!(
+            stats.tcp_txn_fwd_sum_ns / stats.tcp_txn_fwd_count as u64,
+            100
+        );
+        assert_eq!(stats.tcp_txn_fwd_max_ns, 100);
+        // The idle gaps are recorded separately, one fewer than the pairs.
+        assert_eq!(stats.tcp_txn_rev_count, 4);
+        assert_eq!(stats.tcp_txn_rev_max_ns, idle);
+        // A constant gap has no variation.
+        assert_eq!(stats.tcp_jitter_fwd_ns, 0);
+    }
+
+    #[test]
+    fn test_tcp_timing_server_first_flow_uses_rev_accumulator() {
+        // The flow's first packet came from the server (for example Mermin started
+        // mid-connection), so the client's requests travel in the reverse direction. The
+        // request-to-response gaps are then the reverse-to-forward ones.
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+
+        // Response from the server (forward) arrives before any request is seen: no gap.
+        update_tcp_timing(&mut stats, true, true, ack, 1_000);
+        // Next request (reverse) closes a forward-to-reverse gap (idle time).
+        update_tcp_timing(&mut stats, false, true, ack, 6_000);
+        // Its response (forward) closes a reverse-to-forward gap of 50.
+        update_tcp_timing(&mut stats, true, true, ack, 6_050);
+
+        assert_eq!(stats.tcp_txn_rev_count, 1);
+        assert_eq!(stats.tcp_txn_rev_sum_ns, 50);
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, 5_000);
+    }
+
+    #[test]
+    fn test_tcp_timing_multi_segment_response_closes_one_gap() {
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+
+        update_tcp_timing(&mut stats, true, true, ack, 1_000);
+        // Three response segments: only the first closes a gap.
+        update_tcp_timing(&mut stats, false, true, ack, 1_100);
+        update_tcp_timing(&mut stats, false, true, ack, 1_110);
+        update_tcp_timing(&mut stats, false, true, ack, 1_120);
+
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
+        assert_eq!(stats.tcp_txn_fwd_sum_ns, 100);
+        assert_eq!(stats.tcp_txn_rev_count, 0);
+        // The next request measures its idle gap from the last response segment.
+        update_tcp_timing(&mut stats, true, true, ack, 2_000);
+        assert_eq!(stats.tcp_txn_rev_count, 1);
+        assert_eq!(stats.tcp_txn_rev_sum_ns, 880);
+    }
+
+    #[test]
+    fn test_tcp_timing_jitter_tracks_variation_not_latency() {
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+        let mut t = 1_000u64;
+
+        // Constant 1 ms gaps: jitter stays at 0 regardless of the absolute latency.
+        for _ in 0..20 {
+            update_tcp_timing(&mut stats, true, true, ack, t);
+            update_tcp_timing(&mut stats, false, true, ack, t + 1_000_000);
+            t += 2_000_000;
+        }
+        assert_eq!(stats.tcp_jitter_fwd_ns, 0);
+
+        // A gap that differs by 16_000 ns from the previous one adds 16_000 / 16 = 1_000.
+        update_tcp_timing(&mut stats, true, true, ack, t);
+        update_tcp_timing(&mut stats, false, true, ack, t + 1_016_000);
+        assert_eq!(stats.tcp_jitter_fwd_ns, 1_000);
+        assert_eq!(stats.tcp_txn_fwd_max_ns, 1_016_000);
+    }
+
+    #[test]
+    fn test_tcp_timing_zero_gap_still_counts_as_previous_gap() {
+        // A 0 ns gap is a real sample: the next gap must be compared against it.
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+
+        update_tcp_timing(&mut stats, true, true, ack, 1_000);
+        update_tcp_timing(&mut stats, false, true, ack, 1_000);
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
+        assert_eq!(stats.tcp_prev_fwd_gap_ns, 0);
+
+        update_tcp_timing(&mut stats, true, true, ack, 2_000);
+        update_tcp_timing(&mut stats, false, true, ack, 2_160);
+        // |160 - 0| / 16 = 10
+        assert_eq!(stats.tcp_jitter_fwd_ns, 10);
+    }
+
+    #[test]
+    fn test_tcp_syn_sender_is_recorded_once() {
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        assert_eq!(stats.tcp_syn_sender, FlowStats::TCP_SYN_SENDER_NONE);
+
+        // A SYN-ACK (or any non-SYN packet) does not set the sender.
+        let syn_ack = FlowStats::TCP_FLAG_SYN | FlowStats::TCP_FLAG_ACK;
+        update_tcp_timing(&mut stats, true, false, syn_ack, 500);
+        assert_eq!(stats.tcp_syn_sender, FlowStats::TCP_SYN_SENDER_NONE);
+
+        // The first SYN travelling in the reverse direction is recorded and not overwritten
+        // by a later SYN (for example a retransmission or a reused 5-tuple).
+        update_tcp_timing(&mut stats, false, false, FlowStats::TCP_FLAG_SYN, 1_000);
+        assert_eq!(stats.tcp_syn_sender, FlowStats::TCP_SYN_SENDER_REVERSE);
+        update_tcp_timing(&mut stats, true, false, FlowStats::TCP_FLAG_SYN, 2_000);
+        assert_eq!(stats.tcp_syn_sender, FlowStats::TCP_SYN_SENDER_REVERSE);
     }
 
     #[test]

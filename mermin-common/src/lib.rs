@@ -38,7 +38,7 @@
 //! eBPF/userspace compatibility.
 //!
 //! - [`FlowKey`]: Normalized 5-tuple for bidirectional flow aggregation (Community ID compatible)
-//! - [`FlowStats`]: Per-flow counters and metadata stored in eBPF maps (192 bytes)
+//! - [`FlowStats`]: Per-flow counters and metadata stored in eBPF maps (232 bytes)
 //! - [`FlowEvent`]: New-flow ring buffer event carrying the outermost key plus unparsed packet bytes (234 bytes)
 
 pub mod ah;
@@ -325,11 +325,11 @@ unsafe impl aya::Pod for FlowKey {}
 /// Tracks bidirectional counters, timestamps, metadata, and process information.
 /// Only contains data that eBPF can parse (3-layer: Eth + IP + L4).
 /// Memory layout: includes TCP/ICMP fields (flattened) and process metadata (pid, comm).
-/// Breakdown: 88 (u64) + 32 (IP arrays) + 6 (MAC) + 20 (u32) + 6 (u16) + 19 (u8) + 4 (pid) + 16 (comm) + padding
+/// Breakdown: 112 (u64) + 32 (IP arrays) + 6 (MAC) + 36 (u32) + 6 (u16) + 20 (u8) + 4 (pid) + 16 (comm) = 232
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlowStats {
-    // === 8-byte aligned (u64) - 88 bytes ===
+    // === 8-byte aligned (u64) - 112 bytes ===
     /// Timestamp when flow was first observed (nanoseconds since boot)
     pub first_seen_ns: u64,
     /// Timestamp when flow was last observed (nanoseconds since boot)
@@ -352,8 +352,23 @@ pub struct FlowStats {
     pub tcp_last_payload_fwd_ns: u64,
     /// Timestamp of last reverse-direction payload (only meaningful when protocol == TCP)
     pub tcp_last_payload_rev_ns: u64,
-    /// Cumulative transaction time in nanoseconds (only meaningful when protocol == TCP)
-    pub tcp_txn_sum_ns: u64,
+    /// Sum of forward-to-reverse payload gaps in nanoseconds: the time from a forward
+    /// payload packet to the next reverse payload packet. When the flow's first packet
+    /// came from the client this is the request-to-response time (only meaningful when
+    /// protocol == TCP)
+    pub tcp_txn_fwd_sum_ns: u64,
+    /// Sum of reverse-to-forward payload gaps in nanoseconds: the time from a reverse
+    /// payload packet to the next forward payload packet. When the flow's first packet
+    /// came from the server this is the request-to-response time. When it came from the
+    /// client this is the idle time between a response and the next request, which is not a
+    /// transaction latency (only meaningful when protocol == TCP)
+    pub tcp_txn_rev_sum_ns: u64,
+    /// Largest single forward-to-reverse payload gap in nanoseconds (only meaningful when
+    /// protocol == TCP)
+    pub tcp_txn_fwd_max_ns: u64,
+    /// Largest single reverse-to-forward payload gap in nanoseconds (only meaningful when
+    /// protocol == TCP)
+    pub tcp_txn_rev_max_ns: u64,
 
     // === 16-byte arrays - 32 bytes ===
     /// Source IP of the flow's first packet (not normalized). Exported as `source.address`;
@@ -362,17 +377,30 @@ pub struct FlowStats {
     /// Destination IP of the flow's first packet (not normalized)
     pub dst_ip: [u8; 16],
 
-    // === 4-byte aligned (u32) - 20 bytes ===
+    // === 4-byte aligned (u32) - 36 bytes ===
     /// Network interface index where flow was observed
     pub ifindex: u32,
     /// IPv6 Flow Label (forward direction, first seen per interval)
     pub ip_flow_label: u32,
     /// IPv6 Flow Label (reverse direction, first seen per interval)
     pub reverse_ip_flow_label: u32,
-    /// Number of completed transactions (only meaningful when protocol == TCP)
-    pub tcp_txn_count: u32,
-    /// Average jitter in nanoseconds (only meaningful when protocol == TCP)
-    pub tcp_jitter_avg_ns: u32,
+    /// Number of forward-to-reverse payload gaps in `tcp_txn_fwd_sum_ns` (only meaningful
+    /// when protocol == TCP)
+    pub tcp_txn_fwd_count: u32,
+    /// Number of reverse-to-forward payload gaps in `tcp_txn_rev_sum_ns` (only meaningful
+    /// when protocol == TCP)
+    pub tcp_txn_rev_count: u32,
+    /// Smoothed variation of consecutive forward-to-reverse gaps in nanoseconds, as an
+    /// exponentially weighted moving average of |gap - previous gap| with gain 1/16, in the
+    /// style of RFC 3550 interarrival jitter (only meaningful when protocol == TCP)
+    pub tcp_jitter_fwd_ns: u32,
+    /// Same as `tcp_jitter_fwd_ns` for reverse-to-forward gaps
+    pub tcp_jitter_rev_ns: u32,
+    /// Previous forward-to-reverse gap in nanoseconds, clamped to `u32::MAX`; the reference
+    /// for the next jitter sample (0 until the first gap)
+    pub tcp_prev_fwd_gap_ns: u32,
+    /// Previous reverse-to-forward gap in nanoseconds, clamped to `u32::MAX`
+    pub tcp_prev_rev_gap_ns: u32,
 
     // === 2-byte aligned (u16) - 6 bytes ===
     /// EtherType
@@ -386,7 +414,7 @@ pub struct FlowStats {
     /// Source MAC address
     pub src_mac: [u8; 6],
 
-    // === 1-byte aligned (u8) - 19 bytes (11 base + 4 TCP + 4 ICMP) ===
+    // === 1-byte aligned (u8) - 20 bytes (11 base + 5 TCP + 4 ICMP) ===
     /// Direction: 0=egress, 1=ingress (TC hook attachment point)
     pub direction: Direction,
     /// IP version
@@ -417,6 +445,10 @@ pub struct FlowStats {
     pub forward_tcp_flags: u8,
     /// TCP flags from first reverse-direction packet (only meaningful when protocol == TCP)
     pub reverse_tcp_flags: u8,
+    /// Direction the first SYN (without ACK) travelled: `FlowStats::TCP_SYN_SENDER_NONE`,
+    /// `TCP_SYN_SENDER_FORWARD` or `TCP_SYN_SENDER_REVERSE`. The SYN sender is the client
+    /// (only meaningful when protocol == TCP)
+    pub tcp_syn_sender: u8,
     /// ICMP message type (only meaningful when protocol == ICMP or ICMPv6)
     pub icmp_type: u8,
     /// ICMP message code (only meaningful when protocol == ICMP or ICMPv6)
@@ -443,6 +475,15 @@ impl FlowStats {
     pub const TCP_FLAG_URG: u8 = 0x20;
     pub const TCP_FLAG_ECE: u8 = 0x40;
     pub const TCP_FLAG_CWR: u8 = 0x80;
+
+    /// `tcp_syn_sender`: no SYN seen yet.
+    pub const TCP_SYN_SENDER_NONE: u8 = 0;
+    /// `tcp_syn_sender`: the SYN travelled in the flow's forward direction (first packet's
+    /// direction), so the flow's source is the client.
+    pub const TCP_SYN_SENDER_FORWARD: u8 = 1;
+    /// `tcp_syn_sender`: the SYN travelled in the reverse direction, so the flow's source is
+    /// the server.
+    pub const TCP_SYN_SENDER_REVERSE: u8 = 2;
 
     // Private helper to avoid code duplication across 8 public flag accessors
     #[inline]
@@ -491,16 +532,20 @@ impl FlowStats {
     /// # let mut stats = FlowStats {
     /// #     first_seen_ns: 0, last_seen_ns: 0, packets: 0, bytes: 0,
     /// #     reverse_packets: 0, reverse_bytes: 0, tcp_syn_ns: 0, tcp_syn_ack_ns: 0,
-    /// #     tcp_last_payload_fwd_ns: 0, tcp_last_payload_rev_ns: 0, tcp_txn_sum_ns: 0,
+    /// #     tcp_last_payload_fwd_ns: 0, tcp_last_payload_rev_ns: 0,
+    /// #     tcp_txn_fwd_sum_ns: 0, tcp_txn_rev_sum_ns: 0,
+    /// #     tcp_txn_fwd_max_ns: 0, tcp_txn_rev_max_ns: 0,
     /// #     src_ip: [0; 16], dst_ip: [0; 16], ifindex: 0, ip_flow_label: 0,
-    /// #     reverse_ip_flow_label: 0, tcp_txn_count: 0, tcp_jitter_avg_ns: 0,
+    /// #     reverse_ip_flow_label: 0, tcp_txn_fwd_count: 0, tcp_txn_rev_count: 0,
+    /// #     tcp_jitter_fwd_ns: 0, tcp_jitter_rev_ns: 0,
+    /// #     tcp_prev_fwd_gap_ns: 0, tcp_prev_rev_gap_ns: 0,
     /// #     ether_type: EtherType::default(), src_port: 0, dst_port: 0, src_mac: [0; 6],
     /// #     direction: Direction::default(), ip_version: IpVersion::default(),
     /// #     protocol: IpProto::default(), ip_dscp: 0, ip_ecn: 0, ip_ttl: 0,
     /// #     reverse_ip_dscp: 0, reverse_ip_ecn: 0, reverse_ip_ttl: 0,
     /// #     forward_metadata_seen: 0, reverse_metadata_seen: 0, tcp_flags: 0,
     /// #     tcp_state: ConnectionState::default(), forward_tcp_flags: 0,
-    /// #     reverse_tcp_flags: 0, icmp_type: 0, icmp_code: 0,
+    /// #     reverse_tcp_flags: 0, tcp_syn_sender: 0, icmp_type: 0, icmp_code: 0,
     /// #     reverse_icmp_type: 0, reverse_icmp_code: 0,
     /// #     pid: 0, comm: [0; 16],
     /// # };
@@ -816,14 +861,21 @@ mod tests {
             tcp_syn_ack_ns: 0,
             tcp_last_payload_fwd_ns: 0,
             tcp_last_payload_rev_ns: 0,
-            tcp_txn_sum_ns: 0,
+            tcp_txn_fwd_sum_ns: 0,
+            tcp_txn_rev_sum_ns: 0,
+            tcp_txn_fwd_max_ns: 0,
+            tcp_txn_rev_max_ns: 0,
             src_ip: [0; 16],
             dst_ip: [0; 16],
             ifindex: 0,
             ip_flow_label: 0,
             reverse_ip_flow_label: 0,
-            tcp_txn_count: 0,
-            tcp_jitter_avg_ns: 0,
+            tcp_txn_fwd_count: 0,
+            tcp_txn_rev_count: 0,
+            tcp_jitter_fwd_ns: 0,
+            tcp_jitter_rev_ns: 0,
+            tcp_prev_fwd_gap_ns: 0,
+            tcp_prev_rev_gap_ns: 0,
             ether_type: EtherType::default(),
             src_port: 0,
             dst_port: 0,
@@ -843,6 +895,7 @@ mod tests {
             tcp_state: ConnectionState::default(),
             forward_tcp_flags: 0,
             reverse_tcp_flags: 0,
+            tcp_syn_sender: 0,
             icmp_type: 0,
             icmp_code: 0,
             reverse_icmp_type: 0,
@@ -1255,13 +1308,13 @@ mod tests {
     /// 2. Alignment is consistent
     #[test]
     fn test_flow_stats_memory_layout() {
-        // Verify optimized memory layout (192 bytes)
-        // 88 (11 u64) + 32 (2 IP arrays) + 20 (5 u32) + 6 (3 u16) + 6 (MAC)
-        // + 19 (u8: 11 base + 4 TCP + 4 ICMP) + 1 (pad) + 4 (pid) + 16 (comm) = 192
+        // Verify optimized memory layout (232 bytes)
+        // 112 (14 u64) + 32 (2 IP arrays) + 36 (9 u32) + 6 (3 u16) + 6 (MAC)
+        // + 20 (u8: 11 base + 5 TCP + 4 ICMP) + 4 (pid) + 16 (comm) = 232, no padding
         assert_eq!(
             size_of::<FlowStats>(),
-            192,
-            "FlowStats size MUST be 192 bytes for eBPF/userspace compatibility"
+            232,
+            "FlowStats size MUST be 232 bytes for eBPF/userspace compatibility"
         );
 
         // Verify alignment (critical for correct memory access in eBPF)

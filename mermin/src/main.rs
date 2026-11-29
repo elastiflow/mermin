@@ -917,8 +917,8 @@ async fn start_pipeline(
         .map_err(|e| MerminError::internal(format!("failed to scan listening ports: {e}")))?;
 
     // Set LISTENING_PORTS map metrics after initial scan.
-    // Note: This only reflects the startup state; eBPF kprobes maintain the map
-    // in real-time after this, but those changes are not reflected in these metrics.
+    // Note: The map is populated once at startup and not updated afterwards, so these
+    // metrics describe the whole lifetime of the map.
     if metrics::registry::debug_enabled() {
         metrics::registry::EBPF_MAP_SIZE
             .with_label_values(&[

@@ -43,11 +43,21 @@ Because the first packet can come from either endpoint, "forward" in `FlowStats`
 
 ## Layer 2 — Semantic Direction Inference (Userspace)
 
-After the eBPF map is drained into userspace, `DirectionInferrer.infer_from_stats()` (`mermin/src/span/direction.rs`) determines the **semantic role** of each endpoint. It applies four rules in priority order, stopping as soon as one produces a definitive answer.
+After the eBPF map is drained into userspace, `DirectionInferrer.infer_from_stats()` (`mermin/src/span/direction.rs`) determines the **semantic role** of each endpoint. It applies its rules in priority order, stopping as soon as one produces a definitive answer. The order is: TCP SYN sender, listening ports, TCP handshake flags, ephemeral ports, ICMP type, TCP ACK-only fallback, `Internal`.
 
 Flow records can be produced by a capture point that is not an endpoint (for example a switch or a forwarding node), so the rules make no assumption about where Mermin sits. Each one is evidence about whether `source.*` is the client or the server: a SYN comes from the client, a SYN-ACK from the server, and so on. The rule's conclusion is the role of `source.*`; see [Source role and local role](#source-role-and-local-role).
 
-### Rule 1 — Listening Port Map *(highest priority)*
+### Rule 1 — TCP SYN Sender *(highest priority)*
+
+Applies to TCP flows only. eBPF records which way the first SYN without ACK travelled (`FlowStats.tcp_syn_sender`: unknown, same direction as the first packet, or the opposite direction). Only the client sends a SYN, so when it is set it is authoritative. It is direct evidence about this connection, which is why it ranks above the listening-port snapshot:
+
+| SYN direction | Conclusion |
+|---|---|
+| Same direction as the first packet | `source.*` is the **client** |
+| Opposite direction | `source.*` is the **server** |
+| No SYN seen | No determination; fall through |
+
+### Rule 2 — Listening Port Map
 
 At startup, `ListeningPortScanner` reads `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, and `/proc/net/udp6` (using `/proc/1/net/` when running with `hostPID: true`) and populates the shared eBPF `LISTENING_PORTS` hashmap. Each entry is keyed by `ListeningPortKey { port: u16, protocol: IpProto }`.
 
@@ -66,9 +76,14 @@ The conclusion in each row is the same as the previous version of this rule, whi
 
 What the hook does change is how much a match means. The map only holds ports listening on the host Mermin runs on. The first two rows put the matched port on that host's own side of the hook, which is solid evidence. The last two rows put it on the far end, so a match is only reliable for loopback traffic and can be a coincidence otherwise (for example a remote service that uses a port the host also listens on). That was already true before this change, and it matters most when Mermin's host is not an endpoint of the flow.
 
-### Rule 2 — TCP Handshake Flags
+Known limits of the map:
 
-Applies to TCP flows only. Analyses `forward_tcp_flags` (the flags of the first observed packet). The result does not depend on the hook `Direction`; the raw `Direction` only appears in the table below to show the resulting local role. Covers all six positions in the three-way handshake, including late-start cases.
+- It is a **startup snapshot**. Nothing updates it afterwards, so services that start listening later are missed and services that stop are still matched.
+- It is keyed by port and protocol only, with no network namespace or address, and the scan reads the host namespace. A pod's listener is not in it unless the host listens on the same port number.
+
+### Rule 3 — TCP Handshake Flags
+
+Applies to TCP flows only. Analyses `forward_tcp_flags` (the flags of the first observed packet). The result does not depend on the hook `Direction`; the raw `Direction` only appears in the table below to show the resulting local role. It decides the two handshake positions that identify the sender:
 
 The "Local role" column is the role of the endpoint on the local side of the hook (see [Source role and local role](#source-role-and-local-role)). The last column is the role of the exported `source.*`. It follows from who sent the packet, so a given flag pattern gives the same `source.*` role on either hook:
 
@@ -76,12 +91,12 @@ The "Local role" column is the role of the endpoint on the local side of the hoo
 |---|---|---|---|
 | SYN only | Egress | **Client** — we sent the initial SYN | **Client** (it sent the SYN) |
 | SYN+ACK | Ingress | **Client** — we received the server's SYN-ACK | **Server** (it sent the SYN-ACK) |
-| ACK only | Egress | **Client** — we sent the final handshake ACK | **Client** (it sent the final ACK) |
 | SYN only | Ingress | **Server** — we received an inbound SYN | **Client** (it sent the SYN) |
 | SYN+ACK | Egress | **Server** — we sent the SYN-ACK response | **Server** (it sent the SYN-ACK) |
-| ACK only | Ingress | **Server** — we received the final handshake ACK | **Client** (it sent the final ACK) |
 
-### Rule 3 — Ephemeral Port Heuristic
+A bare ACK is deliberately **not** decided here. It is the third handshake packet only if Mermin saw the handshake. Otherwise it is mid-stream traffic that either endpoint may have sent, and it is also what a flow re-created after an idle timeout starts with (see [Known limits](#known-limits)). Treating it as a client packet here would pre-empt the port rule and mislabel server-to-client ACKs. It is handled by the [ACK-only fallback](#rule-6--tcp-ack-only-fallback) instead.
+
+### Rule 4 — Ephemeral Port Heuristic
 
 Applies to TCP and UDP flows. Uses Linux's default ephemeral port range (≥ 32768, matching `/proc/sys/net/ipv4/ip_local_port_range`). This rule reads the first packet's ports from `FlowStats`, so its conclusion is the role of `source.*`:
 
@@ -92,9 +107,9 @@ Applies to TCP and UDP flows. Uses Linux's default ephemeral port range (≥ 327
 | Both ephemeral | Tiebreak: **higher** port → Client; lower port → Server |
 | Both well-known | No determination; fall through to next rule |
 
-### Rule 4 — ICMP Type
+### Rule 5 — ICMP Type
 
-Applies to ICMPv4 and ICMPv6 flows. Combines the ICMP message type with the raw `Direction`. As in Rule 2, the "Local role" column is the role of the endpoint on the local side of the hook and the last column is the role of the exported `source.*`, which does not depend on the hook:
+Applies to ICMPv4 and ICMPv6 flows. Combines the ICMP message type with the raw `Direction`. As in Rule 3, the "Local role" column is the role of the endpoint on the local side of the hook and the last column is the role of the exported `source.*`, which does not depend on the hook:
 
 | Scenario | Local role | `source.*` |
 |---|---|---|
@@ -106,6 +121,10 @@ Applies to ICMPv4 and ICMPv6 flows. Combines the ICMP message type with the raw 
 Recognised request types: Echo Request, Timestamp Request, Address Mask Request, MLD Query.
 Recognised reply types: Echo Reply, Timestamp Reply, Address Mask Reply, MLD Report.
 
+### Rule 6 — TCP ACK-only Fallback
+
+Only reached for TCP flows when none of the rules above decided. If the first packet's flags are exactly ACK, `source.*` is treated as the **client** (the final handshake ACK). This is a weak guess, so it runs last: a first packet of mid-stream ACK from a well-known port is resolved as a server by Rule 4 instead.
+
 ### Fallback
 
 If no rule produces a result, the span kind is `SpanKind::Internal`.
@@ -116,7 +135,7 @@ If no rule produces a result, the span kind is `SpanKind::Internal`.
 
 The first packet can be sent by either endpoint, so a `source.*` that is the server (for example when Mermin starts mid-connection and the first packet it sees is a SYN-ACK) is normal and is reported as `SERVER` / `reverse`.
 
-Example: the client has the higher IP and sends the SYN. Rule 2 says `source.*` is the client, so `source.*` is the client and the span is `CLIENT` / `forward`. This is the same whether the packet is seen leaving the client, arriving at the server, or in transit at a switch, and it does not depend on which IP is lower.
+Example: the client has the higher IP and sends the SYN. Rule 3 says `source.*` is the client, so `source.*` is the client and the span is `CLIENT` / `forward`. This is the same whether the packet is seen leaving the client, arriving at the server, or in transit at a switch, and it does not depend on which IP is lower.
 
 The inference produces one result, the **source role** (whether `source.*` is the client or the server). It drives `SpanKind` and `flow.direction`.
 
@@ -165,12 +184,31 @@ Each exported flow span (`mermin/src/span/flow.rs`, `mermin/src/span/producer.rs
 | `source.port` | Source port of the flow's first packet | Always |
 | `destination.address` | Receiver of the flow's first packet (string) | Always |
 | `destination.port` | Port of the first packet's receiver | Always |
-| `flow.tcp.svc.latency` | Server-side transaction latency | TCP, when the **local role** is server |
-| `flow.tcp.svc.jitter` | Server-side jitter | TCP, when the **local role** is server |
-| `flow.tcp.rndtrip.latency` | Client round-trip latency | TCP, when the **local role** is client |
-| `flow.tcp.rndtrip.jitter` | Client round-trip jitter | TCP, when the **local role** is client |
+| `flow.tcp.svc.latency` | Mean request-to-response time, server side | TCP, when the **local role** is server and at least one transaction was seen |
+| `flow.tcp.svc.jitter` | Jitter of that time, server side | same as `svc.latency` |
+| `flow.tcp.rndtrip.latency` | Mean request-to-response time, client side | TCP, when the **local role** is client and at least one transaction was seen |
+| `flow.tcp.rndtrip.jitter` | Jitter of that time, client side | same as `rndtrip.latency` |
+| `flow.tcp.txn.count` | Number of request-response transactions behind the means | TCP, same condition as the latency attributes |
+| `flow.tcp.txn.latency.max` | Largest single transaction time | TCP, same condition as the latency attributes |
+| `flow.tcp.handshake.latency` | SYN to SYN-ACK time | TCP, when Mermin saw both packets |
 
 The latency attributes are measured from where Mermin captures the packets, not from which endpoint is `source.*`, so they are gated on the local role (see [Source role and local role](#source-role-and-local-role)) rather than on `SpanKind`. They are most meaningful when the capture point is at or next to an endpoint.
+
+### What the TCP timing attributes measure
+
+- `flow.tcp.rndtrip.latency` is **not** a data-segment-to-ACK TCP round-trip time. It is the mean time from a request payload (sent by the client) to the next response payload (sent by the server), observed on the client side. It includes network time and server processing. The name follows the "full round trip of a request and its response" meaning. Long polls, streaming RPCs and slow handlers show up as large values: that is the request-to-response time, not network delay.
+- `flow.tcp.svc.latency` is the same measurement observed on the server side. With the capture point at the server it is close to the application's processing time.
+- `flow.tcp.handshake.latency` (SYN to SYN-ACK) is the only network-delay measurement. It needs the handshake to have been observed.
+- A transaction is counted once per request: payload from one side, then payload from the other. Several response segments close one transaction, and the idle gap between a response and the next request is **not** counted.
+- Pure ACKs carry no payload and are ignored. An exchange where both sides send simultaneously, or a one-way stream, produces few or no transactions, and then the latency attributes are not exported.
+- Values are cumulative over the life of the flow record, so successive exports of a long flow report running means, not per-interval values. The means are not reset on export. `flow.tcp.txn.count` and `flow.tcp.txn.latency.max` let consumers weight and sanity-check them.
+- Jitter follows RFC 3550: a running estimate of the variation between consecutive transaction times, not an average of the latency itself.
+
+### Known limits
+
+- **Idle re-creation.** The userspace flow record for a TCP connection ends after `span.tcp_timeout` without packets (default 20 s), or after `span.tcp_fin_timeout` / `span.tcp_rst_timeout` (default 5 s) once a FIN or RST was seen. A long-lived idle connection that resumes starts a new record whose first packet is mid-stream, so its `source.*` is whichever endpoint sent that packet and may be the server. Use `flow.direction` and `flow.community_id` and do not assume `source.*` is the client.
+- **Same-node traffic.** Mermin attaches to interfaces such as the host side of each pod's veth. A flow between two pods on the same node can be seen on both veths, which may be counted twice. This is not verified and is listed as a possible issue.
+- **Listening ports** are a startup snapshot (see Rule 2).
 
 ---
 
@@ -192,6 +230,7 @@ Packet arrives on network interface
          │  FlowStats.direction  = first-packet hook     │
          │  forward_tcp_flags    = first-packet flags    │
          │  forward/reverse byte & packet counters       │
+         │  tcp_syn_sender, request/response gap sums    │
          │  LISTENING_PORTS map  ← /proc/net at startup  │
          └───────────────────┬───────────────────────────┘
                              │  ring buffer + periodic map poll
@@ -205,11 +244,13 @@ Packet arrives on network interface
          │  DirectionInferrer.infer_from_stats()         │
          │  (mermin/src/span/direction.rs)               │
          │  Rules decide: is source.* client or server?  │
-         │   1. LISTENING_PORTS                          │
-         │   2. TCP handshake flags                      │
-         │   3. Ephemeral port heuristic                 │
-         │   4. ICMP type                                │
-         │   5. Fallback → Internal                      │
+         │   1. TCP SYN sender                           │
+         │   2. LISTENING_PORTS                          │
+         │   3. TCP handshake flags (SYN, SYN-ACK)       │
+         │   4. Ephemeral port heuristic                 │
+         │   5. ICMP type                                │
+         │   6. TCP ACK-only fallback                    │
+         │   7. Fallback → Internal                      │
          │  Result: Client, Server, or Internal          │
          │  Local role derived from the hook             │
          └───────────────────┬───────────────────────────┘
@@ -223,5 +264,6 @@ Packet arrives on network interface
          │  destination.address / destination.port       │
          │  flow.tcp.svc.latency      (local = server)   │
          │  flow.tcp.rndtrip.latency  (local = client)   │
+         │  flow.tcp.txn.count / .latency.max            │
          └───────────────────────────────────────────────┘
 ```

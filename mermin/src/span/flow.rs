@@ -202,11 +202,26 @@ pub struct SpanAttributes {
     pub flow_reverse_packets_total: i64,
 
     // Performance Metrics
+    /// SYN to SYN+ACK time at the capture point (network delay plus server accept time).
+    /// Only set when Mermin saw both packets.
     pub flow_tcp_handshake_latency: Option<i64>,
+    /// Mean request-to-response time when the capture point is on the server side
+    /// (mostly application processing time). Cumulative over the flow's lifetime so far.
     pub flow_tcp_svc_latency: Option<i64>,
+    /// Smoothed variation between consecutive request-to-response times (server side).
     pub flow_tcp_svc_jitter: Option<i64>,
+    /// Mean request-to-response time when the capture point is on the client side
+    /// (network time plus server processing time). This is not a TCP round-trip time
+    /// measured from data segments to their ACKs. Idle gaps between a response and the
+    /// next request are excluded. Cumulative over the flow's lifetime so far.
     pub flow_tcp_rndtrip_latency: Option<i64>,
+    /// Smoothed variation between consecutive request-to-response times (client side).
     pub flow_tcp_rndtrip_jitter: Option<i64>,
+    /// Number of request-to-response gaps behind `svc`/`rndtrip` latency. Use it to
+    /// weight the mean.
+    pub flow_tcp_txn_count: Option<i64>,
+    /// Largest single request-to-response gap observed (nanoseconds).
+    pub flow_tcp_txn_latency_max: Option<i64>,
 
     // Ip-in-Ip Attributes
     #[serde(serialize_with = "serialize_option_ether_type")]
@@ -367,6 +382,8 @@ impl Default for SpanAttributes {
             flow_tcp_svc_jitter: None,
             flow_tcp_rndtrip_latency: None,
             flow_tcp_rndtrip_jitter: None,
+            flow_tcp_txn_count: None,
+            flow_tcp_txn_latency_max: None,
             ipip_network_type: None,
             ipip_network_transport: None,
             ipip_source_address: None,
@@ -701,6 +718,12 @@ impl Traceable for FlowSpan {
         }
         if let Some(value) = self.attributes.flow_tcp_rndtrip_jitter {
             kvs.push(KeyValue::new("flow.tcp.rndtrip.jitter", value));
+        }
+        if let Some(value) = self.attributes.flow_tcp_txn_count {
+            kvs.push(KeyValue::new("flow.tcp.txn.count", value));
+        }
+        if let Some(value) = self.attributes.flow_tcp_txn_latency_max {
+            kvs.push(KeyValue::new("flow.tcp.txn.latency.max", value));
         }
         if let Some(ref value) = self.attributes.ipip_network_type {
             kvs.push(KeyValue::new("ipip.network.type", value.as_str()));

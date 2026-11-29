@@ -61,7 +61,7 @@ Flow Traces preserve connection-level detail that metrics cannot:
 
 - **TCP flags and retransmits**: Correlate network behavior (retransmissions, RST flags) with application symptoms.
 - **Bidirectional statistics**: See bytes/packets in both directions within a single record.
-- **Per-connection timing**: Analyze handshake latency, round-trip time, and jitter for individual flows.
+- **Per-connection timing**: Analyze handshake latency, request-to-response latency, and jitter for individual flows.
 - **Full five-tuple context**: Every flow is tied to specific source/destination addresses and ports.
 
 This is the kind of data network engineers are used to from traditional flow tools — but now it's available in your observability platform alongside your application traces.
