@@ -1,3 +1,15 @@
+## [v0.5.5] - 2026-11-29
+
+### Bug Fixes
+
+- **security:** Fix 3 security issues in jsonptr, quinn-udp, rand (#635)
+- **span:** Make source.* the first packet's source and align to rfc 5103 biflows (#641)
+- **span:** Count only request-to-response gaps for tcp latency and harden direction inference (#642)
+
+[v0.5.4..v0.5.5](https://github.com/elastiflow/mermin/compare/v0.5.4...v0.5.5)
+
+
+
 ## [v0.5.4] - 2026-10-22
 
 ### Bug Fixes
