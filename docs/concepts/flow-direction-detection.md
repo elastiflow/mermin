@@ -43,11 +43,21 @@ Because the first packet can come from either endpoint, "forward" in `FlowStats`
 
 ## Layer 2 — Semantic Direction Inference (Userspace)
 
-After the eBPF map is drained into userspace, `DirectionInferrer.infer_from_stats()` (`mermin/src/span/direction.rs`) determines the **semantic role** of each endpoint. It applies its rules in priority order, stopping as soon as one produces a definitive answer. The order is: listening ports, TCP SYN sender, TCP handshake flags, ephemeral ports, ICMP type, TCP ACK-only fallback, `Internal`.
+After the eBPF map is drained into userspace, `DirectionInferrer.infer_from_stats()` (`mermin/src/span/direction.rs`) determines the **semantic role** of each endpoint. It applies its rules in priority order, stopping as soon as one produces a definitive answer. The order is: TCP SYN sender, listening ports, TCP handshake flags, ephemeral ports, ICMP type, TCP ACK-only fallback, `Internal`.
 
 Flow records can be produced by a capture point that is not an endpoint (for example a switch or a forwarding node), so the rules make no assumption about where Mermin sits. Each one is evidence about whether `source.*` is the client or the server: a SYN comes from the client, a SYN-ACK from the server, and so on. The rule's conclusion is the role of `source.*`; see [Source role and local role](#source-role-and-local-role).
 
-### Rule 1 — Listening Port Map *(highest priority)*
+### Rule 1 — TCP SYN Sender *(highest priority)*
+
+Applies to TCP flows only. eBPF records which way the first SYN without ACK travelled (`FlowStats.tcp_syn_sender`: unknown, same direction as the first packet, or the opposite direction). Only the client sends a SYN, so when it is set it is authoritative. It is direct evidence about this connection, which is why it ranks above the listening-port snapshot:
+
+| SYN direction | Conclusion |
+|---|---|
+| Same direction as the first packet | `source.*` is the **client** |
+| Opposite direction | `source.*` is the **server** |
+| No SYN seen | No determination; fall through |
+
+### Rule 2 — Listening Port Map
 
 At startup, `ListeningPortScanner` reads `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, and `/proc/net/udp6` (using `/proc/1/net/` when running with `hostPID: true`) and populates the shared eBPF `LISTENING_PORTS` hashmap. Each entry is keyed by `ListeningPortKey { port: u16, protocol: IpProto }`.
 
@@ -70,16 +80,6 @@ Known limits of the map:
 
 - It is a **startup snapshot**. Nothing updates it afterwards, so services that start listening later are missed and services that stop are still matched.
 - It is keyed by port and protocol only, with no network namespace or address, and the scan reads the host namespace. A pod's listener is not in it unless the host listens on the same port number.
-
-### Rule 2 — TCP SYN Sender
-
-Applies to TCP flows only. eBPF records which way the first SYN without ACK travelled (`FlowStats.tcp_syn_sender`: unknown, same direction as the first packet, or the opposite direction). Only the client sends a SYN, so when it is set it is authoritative:
-
-| SYN direction | Conclusion |
-|---|---|
-| Same direction as the first packet | `source.*` is the **client** |
-| Opposite direction | `source.*` is the **server** |
-| No SYN seen | No determination; fall through |
 
 ### Rule 3 — TCP Handshake Flags
 
@@ -206,9 +206,9 @@ The latency attributes are measured from where Mermin captures the packets, not 
 
 ### Known limits
 
-- **Idle re-creation.** The eBPF flow entry expires after 20 s without packets for TCP, and after 5 s once a FIN or RST was seen. A long-lived idle connection that resumes starts a new record whose first packet is mid-stream, so its `source.*` is whichever endpoint sent that packet and may be the server. Use `flow.direction` and `flow.community_id` and do not assume `source.*` is the client.
+- **Idle re-creation.** The userspace flow record for a TCP connection ends after `span.tcp_timeout` without packets (default 20 s), or after `span.tcp_fin_timeout` / `span.tcp_rst_timeout` (default 5 s) once a FIN or RST was seen. A long-lived idle connection that resumes starts a new record whose first packet is mid-stream, so its `source.*` is whichever endpoint sent that packet and may be the server. Use `flow.direction` and `flow.community_id` and do not assume `source.*` is the client.
 - **Same-node traffic.** Mermin attaches to interfaces such as the host side of each pod's veth. A flow between two pods on the same node can be seen on both veths, which may be counted twice. This is not verified and is listed as a possible issue.
-- **Listening ports** are a startup snapshot (see Rule 1).
+- **Listening ports** are a startup snapshot (see Rule 2).
 
 ---
 
@@ -244,8 +244,8 @@ Packet arrives on network interface
          │  DirectionInferrer.infer_from_stats()         │
          │  (mermin/src/span/direction.rs)               │
          │  Rules decide: is source.* client or server?  │
-         │   1. LISTENING_PORTS                          │
-         │   2. TCP SYN sender                           │
+         │   1. TCP SYN sender                           │
+         │   2. LISTENING_PORTS                          │
          │   3. TCP handshake flags (SYN, SYN-ACK)       │
          │   4. Ephemeral port heuristic                 │
          │   5. ICMP type                                │

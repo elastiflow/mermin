@@ -127,11 +127,11 @@ const FLOW_EVENT_PACKET_DATA_SIZE: usize = 192;
 /// Configurable in config.hcl:
 ///   pipeline {
 ///     flow_capture {
-///       flow_stats_capacity = 500000  # For high-traffic (500K flows, ~116 MB)
+///       flow_stats_capacity = 500000  # For high-traffic (500K flows, ~155 MB)
 ///     }
 ///   }
 ///
-/// Memory calculation: flows × ~310 bytes (FlowStats: 192 + FlowKey: 58 + BPF overhead: ~58)
+/// Memory calculation: flows × ~310 bytes (FlowStats: 232 + FlowKey: 40 aligned + htab_elem overhead: ~38)
 #[cfg(not(feature = "test"))]
 const MAX_FLOWS: u32 = 10_000_000; // Upper bound, overridden at runtime
 #[cfg(not(feature = "test"))]
@@ -579,13 +579,18 @@ fn update_tcp_timing(
         // Earlier packet was reverse, this packet is forward: a reverse-to-forward gap.
         if stats.tcp_last_payload_rev_ns != 0 {
             let delta = timestamp.saturating_sub(stats.tcp_last_payload_rev_ns);
+            let has_prev_gap = stats.tcp_txn_rev_count > 0;
             stats.tcp_txn_rev_sum_ns = stats.tcp_txn_rev_sum_ns.saturating_add(delta);
             stats.tcp_txn_rev_count = stats.tcp_txn_rev_count.saturating_add(1);
             if delta > stats.tcp_txn_rev_max_ns {
                 stats.tcp_txn_rev_max_ns = delta;
             }
-            stats.tcp_jitter_rev_ns =
-                next_jitter(stats.tcp_jitter_rev_ns, stats.tcp_prev_rev_gap_ns, delta);
+            stats.tcp_jitter_rev_ns = next_jitter(
+                stats.tcp_jitter_rev_ns,
+                has_prev_gap,
+                stats.tcp_prev_rev_gap_ns,
+                delta,
+            );
             stats.tcp_prev_rev_gap_ns = clamp_gap(delta);
 
             // Clear the pending timestamp so further packets of the same burst (for example
@@ -597,13 +602,18 @@ fn update_tcp_timing(
         // Earlier packet was forward, this packet is reverse: a forward-to-reverse gap.
         if stats.tcp_last_payload_fwd_ns != 0 {
             let delta = timestamp.saturating_sub(stats.tcp_last_payload_fwd_ns);
+            let has_prev_gap = stats.tcp_txn_fwd_count > 0;
             stats.tcp_txn_fwd_sum_ns = stats.tcp_txn_fwd_sum_ns.saturating_add(delta);
             stats.tcp_txn_fwd_count = stats.tcp_txn_fwd_count.saturating_add(1);
             if delta > stats.tcp_txn_fwd_max_ns {
                 stats.tcp_txn_fwd_max_ns = delta;
             }
-            stats.tcp_jitter_fwd_ns =
-                next_jitter(stats.tcp_jitter_fwd_ns, stats.tcp_prev_fwd_gap_ns, delta);
+            stats.tcp_jitter_fwd_ns = next_jitter(
+                stats.tcp_jitter_fwd_ns,
+                has_prev_gap,
+                stats.tcp_prev_fwd_gap_ns,
+                delta,
+            );
             stats.tcp_prev_fwd_gap_ns = clamp_gap(delta);
 
             stats.tcp_last_payload_fwd_ns = 0;
@@ -623,10 +633,13 @@ fn clamp_gap(delta: u64) -> u32 {
 /// Follows the RFC 3550 interarrival jitter estimator `J = J + (|D| - J) / 16`, where `D`
 /// is the difference between consecutive gaps (`|delta - prev_gap|`) and not the gap itself.
 /// A flow with a constant gap therefore has a jitter that stays near 0. The first gap has
-/// no predecessor (`prev_gap == 0`) and does not contribute a sample.
+/// no predecessor (`has_prev_gap` is false) and does not contribute a sample. This is
+/// tracked explicitly rather than with `prev_gap == 0`, since a real gap can be 0 ns.
+/// Gaps are clamped to `u32::MAX` ns (about 4.3 s) for the 32-bit jitter state, so jitter
+/// under-reports for responses slower than that; the mean and max are not clamped.
 #[inline(always)]
-fn next_jitter(jitter: u32, prev_gap: u32, delta: u64) -> u32 {
-    if prev_gap == 0 {
+fn next_jitter(jitter: u32, has_prev_gap: bool, prev_gap: u32, delta: u64) -> u32 {
+    if !has_prev_gap {
         return jitter;
     }
     let current = clamp_gap(delta);
@@ -2174,6 +2187,23 @@ mod tests {
         update_tcp_timing(&mut stats, false, true, ack, t + 1_016_000);
         assert_eq!(stats.tcp_jitter_fwd_ns, 1_000);
         assert_eq!(stats.tcp_txn_fwd_max_ns, 1_016_000);
+    }
+
+    #[test]
+    fn test_tcp_timing_zero_gap_still_counts_as_previous_gap() {
+        // A 0 ns gap is a real sample: the next gap must be compared against it.
+        let mut stats = create_test_flow_stats(EtherType::Ipv4, IpProto::Tcp);
+        let ack = FlowStats::TCP_FLAG_ACK;
+
+        update_tcp_timing(&mut stats, true, true, ack, 1_000);
+        update_tcp_timing(&mut stats, false, true, ack, 1_000);
+        assert_eq!(stats.tcp_txn_fwd_count, 1);
+        assert_eq!(stats.tcp_prev_fwd_gap_ns, 0);
+
+        update_tcp_timing(&mut stats, true, true, ack, 2_000);
+        update_tcp_timing(&mut stats, false, true, ack, 2_160);
+        // |160 - 0| / 16 = 10
+        assert_eq!(stats.tcp_jitter_fwd_ns, 10);
     }
 
     #[test]

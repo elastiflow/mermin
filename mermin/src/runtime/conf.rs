@@ -806,19 +806,19 @@ pub struct FlowCapture {
     /// Uses `BPF_F_NO_PREALLOC`: memory grows on demand as flows are tracked, up to this
     /// limit. Once full, new flow insert attempts are dropped.
     ///
-    /// Per-entry cost: ~270 bytes (FlowStats: 192 + FlowKey: 40 aligned + htab_elem: ~38).
-    /// Maximum kernel memory when fully populated: capacity × ~270 bytes.
+    /// Per-entry cost: ~310 bytes (FlowStats: 232 + FlowKey: 40 aligned + htab_elem: ~38).
+    /// Maximum kernel memory when fully populated: capacity × ~310 bytes.
     ///
-    /// Default (16,384) targets typical deployments: ~4.4 MB maximum kernel memory.
+    /// Default (16,384) targets typical deployments: ~5.1 MB maximum kernel memory.
     /// This covers ~3,200 flow records/s at the default 5s poll interval.
     ///
     /// Formula: concurrent_flows = flows_per_sec × avg_flow_lifetime_seconds
     /// Example: 100 FPS × 30s timeout = 3,000 concurrent flows → default has ~5x headroom
     ///
     /// Scale up proportionally for higher traffic:
-    /// - 32,768 (~8.8 MB max) for moderate ingress
-    /// - 65,536 (~17.7 MB max) for high-traffic nodes
-    /// - 131,072+ (~35 MB+ max) for extreme/CDN-scale ingress
+    /// - 32,768 (~10.2 MB max) for moderate ingress
+    /// - 65,536 (~20.3 MB max) for high-traffic nodes
+    /// - 131,072+ (~41 MB+ max) for extreme/CDN-scale ingress
     pub flow_stats_capacity: u32,
 
     /// Max capacity (fixed size) of the FLOW_EVENTS ring buffer in entries (default: 1024)

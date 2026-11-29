@@ -34,13 +34,15 @@
 //!
 //! The [`DirectionInferrer`] applies rules in priority order:
 //!
-//! 1. **Listen Port State** (most reliable): If either port of the first packet matches
-//!    a local listening port tracked in the eBPF map, the listening side is the server.
-//!    The map is a startup snapshot of host-namespace listeners keyed by port and
-//!    protocol only (see `listening_ports`), so it is evidence, not proof.
+//! 1. **TCP SYN Sender** (most reliable): If eBPF saw a SYN without ACK on the flow,
+//!    whoever sent it is the client. This is direct evidence about this connection and
+//!    is authoritative whichever packet came first.
 //!
-//! 2. **TCP SYN Sender**: If eBPF saw a SYN without ACK on the flow, whoever sent it is
-//!    the client. This is authoritative whichever packet came first.
+//! 2. **Listen Port State**: If either port of the first packet matches a local
+//!    listening port tracked in the eBPF map, the listening side is the server. The map
+//!    is a startup snapshot of host-namespace listeners keyed by port and protocol only
+//!    (see `listening_ports`), so it is evidence about the port, not about this
+//!    connection, and ranks below the SYN sender.
 //!
 //! 3. **TCP Handshake Flags**: For TCP flows, analyzes the first packet's flags:
 //!    - SYN → source is the CLIENT
@@ -179,7 +181,7 @@ fn flip_role(kind: &SpanKind) -> SpanKind {
     }
 }
 
-/// Rule 1 decision, given which of the first packet's ports are local listening ports.
+/// Rule 2 decision, given which of the first packet's ports are local listening ports.
 ///
 /// Returns the role of `source.*`: a packet addressed to a listening port came from a
 /// client, and a packet sent from a listening port came from a server.
@@ -220,23 +222,32 @@ impl DirectionInferrer {
     #[must_use = "direction inference result must be used to set the span kind"]
     pub async fn infer_from_stats(&self, stats: &FlowStats) -> SpanKind {
         // Each rule produces the role of source.*.
+        // Rule 1: direct evidence from this connection beats the port-only snapshot.
+        if let Some(source) = Self::check_syn_sender(stats) {
+            return source;
+        }
+
+        // Rule 2
         if let Some(source) = self.check_listening_port(stats).await {
             return source;
         }
 
-        Self::infer_without_listening_ports(stats)
+        Self::infer_after_listening_ports(stats)
     }
 
-    /// Rules 2 to 7: everything that needs no listening-port lookup, in priority order.
+    /// The whole hierarchy except the listening-port lookup (which needs the eBPF map).
+    /// Exists so rule ordering can be tested without a map.
+    #[cfg(test)]
     fn infer_without_listening_ports(stats: &FlowStats) -> SpanKind {
-        if stats.protocol == IpProto::Tcp {
-            if let Some(source) = Self::check_syn_sender(stats) {
-                return source;
-            }
+        Self::check_syn_sender(stats).unwrap_or_else(|| Self::infer_after_listening_ports(stats))
+    }
 
-            if let Some(source) = Self::check_tcp_handshake(stats) {
-                return source;
-            }
+    /// Rules 3 to 7: everything below the listening-port rule, in priority order.
+    fn infer_after_listening_ports(stats: &FlowStats) -> SpanKind {
+        if stats.protocol == IpProto::Tcp
+            && let Some(source) = Self::check_tcp_handshake(stats)
+        {
+            return source;
         }
 
         // Rule 4 compares the first packet's ports, so it also yields the source's role.
@@ -262,7 +273,7 @@ impl DirectionInferrer {
         SpanKind::Internal
     }
 
-    /// Rule 1: Check if either port is in listening ports map
+    /// Rule 2: Check if either port is in listening ports map
     ///
     /// A packet addressed to a listening port was sent by a client; a packet sent from a
     /// listening port was sent by a server. Ports are taken from the first packet
@@ -340,13 +351,16 @@ impl DirectionInferrer {
         classify_listening(src_listening, dst_listening)
     }
 
-    /// Rule 2: TCP SYN sender
+    /// Rule 1: TCP SYN sender
     ///
     /// eBPF records the direction of the first SYN without ACK seen on the flow
     /// (`FlowStats::tcp_syn_sender`). The SYN is always sent by the client, so the source
     /// is the client when the SYN travelled in the first packet's direction and the
-    /// server otherwise. Returns `None` when no SYN was seen.
+    /// server otherwise. Returns `None` for non-TCP flows and when no SYN was seen.
     fn check_syn_sender(stats: &FlowStats) -> Option<SpanKind> {
+        if stats.protocol != IpProto::Tcp {
+            return None;
+        }
         match stats.tcp_syn_sender {
             FlowStats::TCP_SYN_SENDER_FORWARD => Some(SpanKind::Client),
             FlowStats::TCP_SYN_SENDER_REVERSE => Some(SpanKind::Server),
@@ -534,7 +548,7 @@ mod tests {
         }
     }
 
-    // Rules 2 and 4 identify the role of source, so the capture hook
+    // Rules 3 and 5 identify the role of source, so the capture hook
     // must not change the answer.
 
     #[test]
@@ -885,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rule2_roles_for_every_handshake_position() {
+    fn test_rule3_roles_for_every_handshake_position() {
         // (first-packet flags, role of source)
         let positions = [
             (0x02, SpanKind::Client), // SYN
@@ -916,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rule4_roles_for_icmp_request_and_reply() {
+    fn test_rule5_roles_for_icmp_request_and_reply() {
         let cases = [
             (IpProto::Icmp, ICMP_ECHO_REQUEST, SpanKind::Client),
             (IpProto::Icmp, ICMP_ECHO_REPLY, SpanKind::Server),
@@ -948,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rule3_uses_first_packet_ports_for_either_source() {
+    fn test_rule4_uses_first_packet_ports_for_either_source() {
         // The first packet's ports decide: the ephemeral side is source when it is
         // the client, regardless of which IP is lower.
         for lower in BOTH_ORIENTATIONS {
@@ -966,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rule1_classify_listening_table() {
+    fn test_rule2_classify_listening_table() {
         // A packet addressed to a listening port was sent by a client; a packet sent from
         // a listening port was sent by a server.
         assert_eq!(classify_listening(false, true), Some(SpanKind::Client));
@@ -976,9 +990,9 @@ mod tests {
         assert_eq!(classify_listening(true, true), Some(SpanKind::Client));
     }
 
-    /// The original Rule 1 table, which returned the role of the endpoint on the local
+    /// The original listening-port table, which returned the role of the endpoint on the local
     /// side of the hook and so depended on the hook direction.
-    fn legacy_rule1_local_side_role(
+    fn legacy_listening_local_side_role(
         src_listening: bool,
         dst_listening: bool,
         direction: Direction,
@@ -999,8 +1013,8 @@ mod tests {
     }
 
     #[test]
-    fn test_rule1_source_role_matches_legacy_hook_based_table() {
-        // Dropping the hook direction from Rule 1 must not change any outcome: the legacy
+    fn test_rule2_source_role_matches_legacy_hook_based_table() {
+        // Dropping the hook direction from the listening-port rule must not change any outcome: the legacy
         // table's local-side role, translated back to source (the local side is the source
         // on egress and the destination on ingress), is always the source role that
         // `classify_listening` returns.
@@ -1008,12 +1022,11 @@ mod tests {
             for src_listening in [false, true] {
                 for dst_listening in [false, true] {
                     let legacy_source =
-                        legacy_rule1_local_side_role(src_listening, dst_listening, direction).map(
-                            |local| match direction {
+                        legacy_listening_local_side_role(src_listening, dst_listening, direction)
+                            .map(|local| match direction {
                                 Direction::Egress => local,
                                 Direction::Ingress => flip_role(&local),
-                            },
-                        );
+                            });
 
                     assert_eq!(
                         classify_listening(src_listening, dst_listening),
@@ -1027,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rule1_roles_for_either_source() {
+    fn test_rule2_roles_for_either_source() {
         // A listening port on destination means source is the client; a listening port on
         // source means source is the server.
         let cases = [
@@ -1081,7 +1094,7 @@ mod tests {
     #[test]
     fn test_mid_stream_ack_from_server_port_is_server() {
         // First packet is a mid-stream ACK sent by the server (well-known source port).
-        // The old rule 2 called this a CLIENT; now the port rule says the source is the server.
+        // The old handshake rule called this a CLIENT; now the port rule says the source is the server.
         for direction in BOTH_DIRECTIONS {
             let mut stats = stats_with_first_packet(IpProto::Tcp, true, direction);
             stats.forward_tcp_flags = ACK;
