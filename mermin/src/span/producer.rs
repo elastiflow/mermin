@@ -708,6 +708,7 @@ impl FlowWorker {
         }
 
         // TODO: Skip tunneled flow processing for now - untested and needs refactoring
+        // Note: these are the normalized map-key IPs (lower IP first), not source/destination.
         debug!(
             event.name = "tunneled_flow.skipped",
             worker.id = self.worker_id,

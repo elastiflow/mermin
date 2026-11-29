@@ -68,7 +68,7 @@ What the hook does change is how much a match means. The map only holds ports li
 
 ### Rule 2 — TCP Handshake Flags
 
-Applies to TCP flows only. Analyses `forward_tcp_flags` (the flags of the first observed packet) together with the raw `Direction`. Covers all six positions in the three-way handshake, including late-start cases.
+Applies to TCP flows only. Analyses `forward_tcp_flags` (the flags of the first observed packet). The result does not depend on the hook `Direction`; the raw `Direction` only appears in the table below to show the resulting local role. Covers all six positions in the three-way handshake, including late-start cases.
 
 The "Local role" column is the role of the endpoint on the local side of the hook (see [Source role and local role](#source-role-and-local-role)). The last column is the role of the exported `source.*`. It follows from who sent the packet, so a given flag pattern gives the same `source.*` role on either hook:
 
