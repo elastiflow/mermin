@@ -186,6 +186,10 @@ unsafe impl aya::Pod for LogEntry {}
 /// This key is normalized during flow creation to ensure both directions of a flow
 /// (A→B and B→A) map to the same key.
 ///
+/// The normalized key is only the eBPF map key and the Community ID input. It does not say
+/// which endpoint sent the first packet, so it is not the exported `source.*` /
+/// `destination.*`; those come from the original-orientation [`FlowStats`] record.
+///
 /// Memory layout: 38 bytes (16+16 IPs + 2+2 ports + 1+1 version+proto)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -330,11 +334,13 @@ pub struct FlowStats {
     pub first_seen_ns: u64,
     /// Timestamp when flow was last observed (nanoseconds since boot)
     pub last_seen_ns: u64,
-    /// Packet count in forward direction (matches normalized key's src→dst)
+    /// Packet count in forward direction (same direction as the flow's first packet,
+    /// i.e. from `src_ip`/`src_port` to `dst_ip`/`dst_port` below; this is not
+    /// necessarily the normalized key's src→dst direction)
     pub packets: u64,
     /// Byte count in forward direction
     pub bytes: u64,
-    /// Packet count in reverse direction (opposite of normalized key)
+    /// Packet count in reverse direction (opposite of the flow's first packet)
     pub reverse_packets: u64,
     /// Byte count in reverse direction
     pub reverse_bytes: u64,
@@ -350,9 +356,10 @@ pub struct FlowStats {
     pub tcp_txn_sum_ns: u64,
 
     // === 16-byte arrays - 32 bytes ===
-    /// Original source IP
+    /// Source IP of the flow's first packet (not normalized). Exported as `source.address`;
+    /// the endpoint that sent the first packet is the flow's source.
     pub src_ip: [u8; 16],
-    /// Original destination IP
+    /// Destination IP of the flow's first packet (not normalized)
     pub dst_ip: [u8; 16],
 
     // === 4-byte aligned (u32) - 20 bytes ===
@@ -370,9 +377,9 @@ pub struct FlowStats {
     // === 2-byte aligned (u16) - 6 bytes ===
     /// EtherType
     pub ether_type: EtherType,
-    /// Original source port
+    /// Source port of the flow's first packet (not normalized); exported as `source.port`
     pub src_port: u16,
-    /// Original destination port
+    /// Destination port of the flow's first packet (not normalized)
     pub dst_port: u16,
 
     // === 6-byte array (MAC address) - 6 bytes ===
@@ -441,6 +448,28 @@ impl FlowStats {
     #[inline]
     fn get_tcp_flag(flags: u8, mask: u8) -> bool {
         (flags & mask) != 0
+    }
+
+    /// Whether a packet with the given (un-normalized) flow key travels in the same
+    /// direction as the flow's first packet, i.e. from `src_ip`/`src_port` to
+    /// `dst_ip`/`dst_port` in this record.
+    ///
+    /// This is the biflow forward direction (RFC 5103 section 2): packets sent by the
+    /// Biflow Source. `key` must be the raw packet key, not the normalized map key.
+    ///
+    /// The source IP decides. Ports are only compared when both endpoints share an IP
+    /// (loopback, processes on the same host), where the IP cannot tell the directions
+    /// apart. This mirrors the tiebreak in [`FlowKey::should_normalize`] and leaves
+    /// ICMP flows, whose key ports hold type/code, unaffected.
+    #[inline]
+    pub fn is_first_packet_direction(&self, key: &FlowKey) -> bool {
+        if key.src_ip != self.src_ip {
+            return false;
+        }
+        if self.src_ip == self.dst_ip {
+            return key.src_port == self.src_port;
+        }
+        true
     }
 
     /// Returns whether the FIN (finish) TCP flag is set.
@@ -821,6 +850,91 @@ mod tests {
             pid: 0,
             comm: [0; 16],
         }
+    }
+
+    /// Stats whose first packet was `src:sport -> dst:dport`.
+    fn stats_with_first_packet(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16) -> FlowStats {
+        let mut stats = create_flow_stats_zeroed();
+        stats.src_ip = src;
+        stats.dst_ip = dst;
+        stats.src_port = sport;
+        stats.dst_port = dport;
+        stats
+    }
+
+    fn ip4(octets: [u8; 4]) -> [u8; 16] {
+        let mut ip = [0u8; 16];
+        ip[..4].copy_from_slice(&octets);
+        ip
+    }
+
+    fn raw_key(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16) -> FlowKey {
+        FlowKey {
+            src_ip: src,
+            dst_ip: dst,
+            src_port: sport,
+            dst_port: dport,
+            ip_version: IpVersion::V4,
+            protocol: IpProto::Tcp,
+        }
+    }
+
+    #[test]
+    fn test_is_first_packet_direction_different_ips() {
+        // The higher IP sent the first packet, so the record is not in normalized order.
+        let client = ip4([10, 0, 0, 2]);
+        let server = ip4([10, 0, 0, 1]);
+        let stats = stats_with_first_packet(client, server, 50000, 80);
+
+        assert!(stats.is_first_packet_direction(&raw_key(client, server, 50000, 80)));
+        assert!(!stats.is_first_packet_direction(&raw_key(server, client, 80, 50000)));
+    }
+
+    #[test]
+    fn test_is_first_packet_direction_ignores_ports_for_different_ips() {
+        // Different IPs: the IP alone decides. ICMP key ports hold type/code and may
+        // differ between request and reply without changing the direction.
+        let a = ip4([10, 0, 0, 1]);
+        let b = ip4([10, 0, 0, 2]);
+        let stats = stats_with_first_packet(a, b, 0x0800, 0);
+
+        assert!(stats.is_first_packet_direction(&raw_key(a, b, 0x0300, 0)));
+        assert!(!stats.is_first_packet_direction(&raw_key(b, a, 0x0800, 0)));
+    }
+
+    #[test]
+    fn test_is_first_packet_direction_same_ip_uses_ports() {
+        // Loopback: both endpoints share an IP, so the ports tell the directions apart.
+        let lo = ip4([127, 0, 0, 1]);
+        let stats = stats_with_first_packet(lo, lo, 50000, 80);
+
+        assert!(stats.is_first_packet_direction(&raw_key(lo, lo, 50000, 80)));
+        assert!(!stats.is_first_packet_direction(&raw_key(lo, lo, 80, 50000)));
+
+        // The first packet came from the lower port: still judged by the record, not by
+        // which port the normalized key would put first.
+        let stats = stats_with_first_packet(lo, lo, 80, 50000);
+        assert!(stats.is_first_packet_direction(&raw_key(lo, lo, 80, 50000)));
+        assert!(!stats.is_first_packet_direction(&raw_key(lo, lo, 50000, 80)));
+    }
+
+    #[test]
+    fn test_is_first_packet_direction_ipv6() {
+        let mut a = [0u8; 16];
+        a[0] = 0x20;
+        a[1] = 0x01;
+        a[15] = 2;
+        let mut b = a;
+        b[15] = 1;
+
+        let stats = stats_with_first_packet(a, b, 443, 54321);
+        assert!(stats.is_first_packet_direction(&raw_key(a, b, 443, 54321)));
+        assert!(!stats.is_first_packet_direction(&raw_key(b, a, 54321, 443)));
+
+        // Same IPv6 address on both ends falls back to ports.
+        let stats = stats_with_first_packet(a, a, 443, 54321);
+        assert!(stats.is_first_packet_direction(&raw_key(a, a, 443, 54321)));
+        assert!(!stats.is_first_packet_direction(&raw_key(a, a, 54321, 443)));
     }
 
     #[test]

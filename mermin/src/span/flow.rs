@@ -83,6 +83,9 @@ pub struct FlowSpan {
     pub trace_id: Option<opentelemetry::trace::TraceId>,
     pub start_time: SystemTime,
     pub end_time: SystemTime,
+    /// The observer's inferred direction of the connection, expressed relative to
+    /// `source.*`: `Client` means the observer inferred that the source initiated the
+    /// connection, `Server` that the source is the responder.
     #[serde(serialize_with = "serialize_span_kind")]
     pub span_kind: SpanKind,
     pub attributes: Arc<SpanAttributes>,

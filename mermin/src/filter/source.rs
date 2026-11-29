@@ -25,7 +25,7 @@ use tracing::{error, warn};
 
 use crate::{
     filter::opts::{FilteringOptions, FilteringPair},
-    ip::{Error as IpError, resolve_addrs},
+    ip::{Error as IpError, flow_stats_to_ip_addrs},
     runtime::conf::Conf,
     span::tcp::TcpFlags,
 };
@@ -373,13 +373,14 @@ impl PacketFilter {
     /// Determines if a flow should be tracked based on configured filter rules.
     ///
     /// Evaluates flow-level filtering using [`mermin_common::FlowKey`] and
-    /// [`mermin_common::FlowStats`] from the eBPF layer. Returns `Ok(true)` when the
+    /// [`mermin_common::FlowStats`] from the eBPF layer. `source.*` and `destination.*`
+    /// filters are matched against the first packet recorded in the stats. Returns `Ok(true)` when the
     /// flow passes all applicable filters and should be tracked, `Ok(false)` when it is
     /// filtered out, or an error if IP addresses cannot be resolved from the flow key.
     ///
     /// # Errors
     ///
-    /// Returns [`IpError`] if the raw IP bytes in `flow_key` cannot be resolved into
+    /// Returns [`IpError`] if the raw IP bytes in `stats` cannot be resolved into
     /// valid [`std::net::IpAddr`] values.
     #[must_use = "filtering decision must not be discarded"]
     pub fn should_track_flow(
@@ -509,29 +510,17 @@ impl PacketFilter {
             check_filter!(&self.flow.connection_state, stats.tcp_state.as_str());
         }
 
-        // Source/Destination filters (requires IP parsing)
-        let (src_addr, dst_addr) = resolve_addrs(
-            flow_key.ip_version,
-            [
-                flow_key.src_ip[0],
-                flow_key.src_ip[1],
-                flow_key.src_ip[2],
-                flow_key.src_ip[3],
-            ],
-            [
-                flow_key.dst_ip[0],
-                flow_key.dst_ip[1],
-                flow_key.dst_ip[2],
-                flow_key.dst_ip[3],
-            ],
-            flow_key.src_ip,
-            flow_key.dst_ip,
-        )?;
+        // Source/Destination filters (requires IP parsing).
+        // These match the exported `source.*` / `destination.*` attributes, which are the
+        // flow's first packet as stored in the stats. The (normalized) flow key must not be
+        // used here: its lower-IP-first ordering does not say which endpoint sent the
+        // first packet.
+        let (src_addr, dst_addr) = flow_stats_to_ip_addrs(stats)?;
 
         check_filter!(&self.source.address, &src_addr);
-        check_filter!(&self.source.port, &flow_key.src_port);
+        check_filter!(&self.source.port, &stats.src_port);
         check_filter!(&self.destination.address, &dst_addr);
-        check_filter!(&self.destination.port, &flow_key.dst_port);
+        check_filter!(&self.destination.port, &stats.dst_port);
 
         Ok(true)
     }
@@ -625,6 +614,18 @@ mod tests {
         }
     }
 
+    /// Stats whose first packet matches `key`'s addressing. Source/destination filters
+    /// read the first packet from the stats, not from the (normalized) flow key.
+    fn mock_flow_stats_for(key: &FlowKey, ifindex: u32) -> FlowStats {
+        let mut stats = mock_flow_stats(ifindex);
+        stats.src_ip = key.src_ip;
+        stats.dst_ip = key.dst_ip;
+        stats.src_port = key.src_port;
+        stats.dst_port = key.dst_port;
+        stats.ip_version = key.ip_version;
+        stats
+    }
+
     fn build_filter(filters: HashMap<String, FilteringOptions>) -> PacketFilter {
         let mut conf = Conf::default();
         conf.filter = Some(filters);
@@ -700,6 +701,81 @@ mod tests {
     }
 
     #[test]
+    fn test_source_destination_filters_follow_first_packet_not_normalized_key() {
+        // The normalized key always has the lower IP as `src`, but source.* is the first
+        // packet's source. Here the client (10.0.0.2, the higher IP) sends first, so
+        // the key's src is the server (10.0.0.1) while the stats' src is the client.
+        let flow_key = mock_flow_key(
+            "10.0.0.1".parse().unwrap(),
+            80,
+            "10.0.0.2".parse().unwrap(),
+            50000,
+            IpProto::Tcp,
+        );
+        let mut stats = mock_flow_stats(1);
+        stats.src_ip = flow_key.dst_ip;
+        stats.dst_ip = flow_key.src_ip;
+        stats.src_port = flow_key.dst_port;
+        stats.dst_port = flow_key.src_port;
+
+        let source_is_client = build_filter(HashMap::from([(
+            "source".to_string(),
+            FilteringOptions {
+                address: Some(FilteringPair {
+                    match_list: vec!["10.0.0.2".to_string()],
+                    ..Default::default()
+                }),
+                port: Some(FilteringPair {
+                    match_list: vec!["50000".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]));
+        assert!(
+            source_is_client
+                .should_track_flow(&flow_key, &stats)
+                .unwrap()
+        );
+
+        let source_is_server = build_filter(HashMap::from([(
+            "source".to_string(),
+            FilteringOptions {
+                address: Some(FilteringPair {
+                    match_list: vec!["10.0.0.1".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]));
+        assert!(
+            !source_is_server
+                .should_track_flow(&flow_key, &stats)
+                .unwrap()
+        );
+
+        let destination_is_server = build_filter(HashMap::from([(
+            "destination".to_string(),
+            FilteringOptions {
+                address: Some(FilteringPair {
+                    match_list: vec!["10.0.0.1".to_string()],
+                    ..Default::default()
+                }),
+                port: Some(FilteringPair {
+                    match_list: vec!["80".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]));
+        assert!(
+            destination_is_server
+                .should_track_flow(&flow_key, &stats)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn test_filter_destination_port() {
         let filter = build_filter(HashMap::from([(
             "destination".to_string(),
@@ -726,13 +802,10 @@ mod tests {
             8080,
             IpProto::Tcp,
         );
-        let flow_stats = mock_flow_stats(1);
-        assert!(filter.should_track_flow(&flow_key_ok, &flow_stats).unwrap());
-        assert!(
-            !filter
-                .should_track_flow(&flow_key_bad, &flow_stats)
-                .unwrap()
-        );
+        let stats_ok = mock_flow_stats_for(&flow_key_ok, 1);
+        let stats_bad = mock_flow_stats_for(&flow_key_bad, 1);
+        assert!(filter.should_track_flow(&flow_key_ok, &stats_ok).unwrap());
+        assert!(!filter.should_track_flow(&flow_key_bad, &stats_bad).unwrap());
     }
 
     #[test]
@@ -762,13 +835,10 @@ mod tests {
             53,
             IpProto::Udp,
         );
-        let flow_stats = mock_flow_stats(1);
-        assert!(filter.should_track_flow(&flow_key_ok, &flow_stats).unwrap());
-        assert!(
-            !filter
-                .should_track_flow(&flow_key_bad, &flow_stats)
-                .unwrap()
-        );
+        let stats_ok = mock_flow_stats_for(&flow_key_ok, 1);
+        let stats_bad = mock_flow_stats_for(&flow_key_bad, 1);
+        assert!(filter.should_track_flow(&flow_key_ok, &stats_ok).unwrap());
+        assert!(!filter.should_track_flow(&flow_key_bad, &stats_bad).unwrap());
     }
 
     #[test]
@@ -1012,8 +1082,6 @@ mod tests {
             },
         )]));
 
-        let flow_stats = mock_flow_stats(1);
-
         let flow_key_ok = mock_flow_key(
             "192.168.1.50".parse().unwrap(),
             1,
@@ -1021,7 +1089,11 @@ mod tests {
             2,
             IpProto::Tcp,
         );
-        assert!(filter.should_track_flow(&flow_key_ok, &flow_stats).unwrap());
+        assert!(
+            filter
+                .should_track_flow(&flow_key_ok, &mock_flow_stats_for(&flow_key_ok, 1))
+                .unwrap()
+        );
 
         // Wildcard "10.*" failed to parse, so this IP (which would have matched a wildcard) now fails
         let flow_key_was_wildcard = mock_flow_key(
@@ -1033,7 +1105,10 @@ mod tests {
         );
         assert!(
             !filter
-                .should_track_flow(&flow_key_was_wildcard, &flow_stats)
+                .should_track_flow(
+                    &flow_key_was_wildcard,
+                    &mock_flow_stats_for(&flow_key_was_wildcard, 1),
+                )
                 .unwrap()
         );
     }
@@ -1079,7 +1154,7 @@ mod tests {
             443,
             IpProto::Tcp,
         );
-        let flow_stats = mock_flow_stats(1);
+        let flow_stats = mock_flow_stats_for(&flow_key, 1);
         assert!(filter.should_track_flow(&flow_key, &flow_stats).unwrap());
     }
 

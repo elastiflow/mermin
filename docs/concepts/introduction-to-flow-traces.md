@@ -120,7 +120,7 @@ The fundamental mapping is straightforward: one flow record becomes one span.
 
 - The **span's start and end times** represent the observation window of the flow record.
 - The **span's attributes** contain all the details of the flow — endpoints, protocol, metrics, and metadata.
-- The **span kind** (`CLIENT`, `SERVER`, or `INTERNAL`) indicates the observer's inferred direction of the connection.
+- The **span kind** (`CLIENT`, `SERVER`, or `INTERNAL`) is the observer's inferred direction of the connection, expressed relative to the source endpoint: `CLIENT` means the observer inferred that the source initiated the connection, and `SERVER` means it inferred that the source is the responder.
 
 ### Bidirectional Metrics
 

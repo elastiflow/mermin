@@ -1,19 +1,45 @@
 //! Span kind direction inference for network flows.
 //!
-//! This module determines the OpenTelemetry [`SpanKind`] for a flow — whether the
-//! agent is observing the CLIENT side (connection initiator), the SERVER side
-//! (connection receiver), or an INTERNAL flow where the role cannot be determined.
+//! This module determines the OpenTelemetry [`SpanKind`] for a flow, and the matching
+//! `flow.direction`. Both are the observer's inferred direction of the connection,
+//! expressed relative to the flow's **source** endpoint (`source.*`): CLIENT means the
+//! observer inferred that `source.*` is the connection initiator, SERVER means it
+//! inferred that `source.*` is the responder, and INTERNAL means the roles cannot be
+//! determined.
+//!
+//! # How roles are derived
+//!
+//! `source.*` and `destination.*` are the first packet of the flow as stored in
+//! `FlowStats` (`src_ip`, `src_port`, `dst_ip`, `dst_port`): `source.*` is the endpoint
+//! that sent the first packet. (The eBPF map key is normalized with the lower IP first,
+//! but that key is only used for lookups and the Community ID, not for `source.*`.)
+//!
+//! Flow records are produced by an observer that is not necessarily an endpoint of the
+//! connection (it may be a switch, for example), so the inference does not assume
+//! anything about where Mermin sits. Every rule below is evidence about whether
+//! `source.*` is the client or the server: a SYN comes from the client, a SYN-ACK from
+//! the server, a packet addressed to a listening port from a client, and so on. The
+//! rule's result is the source's role.
+//!
+//! The inferred role is the **source role** and drives the span kind and `flow.direction`.
+//!
+//! Service-latency attributes need a second, derived value: the **local role**, i.e. the
+//! role of the endpoint on the local side of the capture hook (the source on egress, the
+//! destination on ingress). [`local_role`] derives it from the source role and the first
+//! packet's hook direction (`FlowStats::direction`). It is only meaningful when the
+//! capture point is at or next to an endpoint, and is not exported as `flow.direction` or
+//! span kind.
 //!
 //! # Inference Hierarchy
 //!
 //! The [`DirectionInferrer`] applies rules in priority order:
 //!
-//! 1. **Listen Port State** (most reliable): If either port matches a local listening
-//!    port tracked in the eBPF map, the flow is SERVER-side.
+//! 1. **Listen Port State** (most reliable): If either port of the first packet matches
+//!    a local listening port tracked in the eBPF map, the listening side is the server.
 //!
-//! 2. **TCP Handshake Flags**: For TCP flows, analyzes SYN and SYN-ACK patterns:
-//!    - Forward SYN + Reverse SYN-ACK → CLIENT
-//!    - Forward SYN-ACK + Reverse SYN → SERVER
+//! 2. **TCP Handshake Flags**: For TCP flows, analyzes the first packet's flags:
+//!    - SYN or final ACK → source is the CLIENT
+//!    - SYN-ACK → source is the SERVER
 //!
 //! 3. **Port Number Heuristic**: Higher port number is typically the client.
 //!
@@ -43,7 +69,7 @@ use std::sync::Arc;
 
 use aya::maps::HashMap as EbpfHashMap;
 use mermin_common::{
-    Direction, FlowKey, FlowStats, ListeningPortKey,
+    Direction, FlowStats, ListeningPortKey,
     ip::IpProto,
     tcp::{TCP_FLAG_ACK, TCP_FLAG_SYN},
 };
@@ -70,10 +96,14 @@ const ICMPV6_ECHO_REPLY: u8 = 129;
 const ICMPV6_MLD_QUERY: u8 = 130;
 const ICMPV6_MLD_REPORT: u8 = 131;
 
-/// The inferred direction of a flow from the observer's perspective.
+/// The observer's inferred direction of a flow, expressed relative to its `source.*`
+/// endpoint.
+///
+/// `Forward` means the observer inferred that `source.*` is the initiator (client) and
+/// `destination.*` the responder (server); `Reverse` is the opposite.
 ///
 /// Corresponds to the OTel `flow.direction` semantic convention attribute and is
-/// always consistent with [`SpanKind`]:
+/// always consistent with the [`SpanKind`] (also relative to `source.*`):
 ///
 /// | `SpanKind` | `FlowDirection` |
 /// |------------|-----------------|
@@ -111,6 +141,46 @@ impl From<SpanKind> for FlowDirection {
     }
 }
 
+/// Role of the endpoint on the local side of the capture hook, derived from the role of
+/// `source.*` (`source_kind`) and the hook the flow's first packet was seen on
+/// (`FlowStats::direction`).
+///
+/// The local endpoint is the source on egress and the destination on ingress, so the
+/// result is `source_kind` on egress and its opposite on ingress. Only meaningful when
+/// the capture point is at or adjacent to an endpoint. Used solely to gate the
+/// local-role dependent `flow.tcp.svc.*` (server) and `flow.tcp.rndtrip.*` (client)
+/// attributes; never exported as span kind or `flow.direction`.
+pub fn local_role(source_kind: &SpanKind, direction: Direction) -> SpanKind {
+    match direction {
+        Direction::Egress => source_kind.clone(),
+        Direction::Ingress => flip_role(source_kind),
+    }
+}
+
+/// Swap Client and Server; any other kind (Internal) is unchanged.
+fn flip_role(kind: &SpanKind) -> SpanKind {
+    match kind {
+        SpanKind::Client => SpanKind::Server,
+        SpanKind::Server => SpanKind::Client,
+        other => other.clone(),
+    }
+}
+
+/// Rule 1 decision, given which of the first packet's ports are local listening ports.
+///
+/// Returns the role of `source.*`: a packet addressed to a listening port came from a
+/// client, and a packet sent from a listening port came from a server.
+/// `dst_listening` takes priority over `src_listening`.
+fn classify_listening(src_listening: bool, dst_listening: bool) -> Option<SpanKind> {
+    if dst_listening {
+        Some(SpanKind::Client)
+    } else if src_listening {
+        Some(SpanKind::Server)
+    } else {
+        None
+    }
+}
+
 /// Direction inference engine
 ///
 /// Determines whether a flow represents CLIENT, SERVER, or INTERNAL traffic
@@ -128,56 +198,60 @@ impl DirectionInferrer {
         }
     }
 
-    /// Infer the direction of a flow (CLIENT, SERVER, or INTERNAL)
+    /// Infer the role of the flow's `source.*` endpoint (CLIENT, SERVER, or INTERNAL).
     ///
-    /// Applies the inference rule hierarchy described in the [module-level documentation](self)
-    /// to determine the role of the observed endpoint. Returns the OpenTelemetry [`SpanKind`].
+    /// Applies the inference rule hierarchy described in the [module-level documentation](self).
+    /// The result is the observer's inferred role of `source.*`: use it for the span kind and
+    /// `flow.direction`. For local-role dependent measurements such as service latency, pass
+    /// it to [`local_role`] together with `stats.direction`.
     #[must_use = "direction inference result must be used to set the span kind"]
-    pub async fn infer_from_stats(&self, flow_key: &FlowKey, stats: &FlowStats) -> SpanKind {
-        if let Some(kind) = self.check_listening_port(flow_key, stats).await {
-            return kind;
+    pub async fn infer_from_stats(&self, stats: &FlowStats) -> SpanKind {
+        // Each rule produces the role of source.*.
+        if let Some(source) = self.check_listening_port(stats).await {
+            return source;
         }
 
         if stats.protocol == IpProto::Tcp
-            && let Some(kind) = Self::check_tcp_handshake(stats)
+            && let Some(source) = Self::check_tcp_handshake(stats)
         {
-            return kind;
+            return source;
         }
 
+        // Rule 3 compares the first packet's ports, so it also yields the source's role.
         if matches!(stats.protocol, IpProto::Tcp | IpProto::Udp)
-            && let Some(kind) = Self::check_ephemeral_port(flow_key)
+            && let Some(source) = Self::check_ephemeral_port(stats.src_port, stats.dst_port)
         {
-            return kind;
+            return source;
         }
 
         if matches!(stats.protocol, IpProto::Icmp | IpProto::Ipv6Icmp)
-            && let Some(kind) = Self::check_icmp_type(stats)
+            && let Some(source) = Self::check_icmp_type(stats)
         {
-            return kind;
+            return source;
         }
 
         SpanKind::Internal
     }
 
-    /// Rule 1: Check if either port is in listening ports map, combined with direction
+    /// Rule 1: Check if either port is in listening ports map
     ///
-    /// Direction is essential here because the same port appearing in different
-    /// positions combined with the flow's direction determines our role:
+    /// A packet addressed to a listening port was sent by a client; a packet sent from a
+    /// listening port was sent by a server. Ports are taken from the first packet
+    /// (`stats.src_port`/`stats.dst_port`), not from the normalized flow key, so they are
+    /// in the same frame as `source.*` and `destination.*`.
     ///
-    /// - `dst_port` listening + Ingress → we are the server receiving a request
-    /// - `src_port` listening + Egress  → we are the server sending a response
-    /// - `dst_port` listening + Egress  → we are the client connecting to our own
-    ///   server (loopback); return `SpanKind::Client`
-    /// - `src_port` listening + Ingress → we are the client receiving a response from
-    ///   our own server (loopback); return `SpanKind::Client`
+    /// - `dst_port` listening → source is the client
+    /// - `src_port` listening → source is the server
     ///
-    /// Returns `Some(SpanKind)` when a local listening port is matched,
-    /// or `None` when neither port is in the map.
-    async fn check_listening_port(
-        &self,
-        flow_key: &FlowKey,
-        stats: &FlowStats,
-    ) -> Option<SpanKind> {
+    /// The hook direction does not change this conclusion (the original per-hook table
+    /// gave the same source role in every case), but it does change how much a match
+    /// means: the map only holds this host's listening ports, so a match is solid
+    /// evidence when the port is on the local side of the hook (ingress `dst_port`,
+    /// egress `src_port`) and only reliable for loopback when it is on the far side.
+    ///
+    /// Returns the role of **source** as `Some(SpanKind)` when a local
+    /// listening port is matched, or `None` when neither port is in the map.
+    async fn check_listening_port(&self, stats: &FlowStats) -> Option<SpanKind> {
         let map = self.listening_ports_map.lock().await;
 
         let lookup_port = |port: u16| -> bool {
@@ -230,27 +304,21 @@ impl DirectionInferrer {
             }
         };
 
-        if lookup_port(flow_key.dst_port) {
-            return Some(match stats.direction {
-                Direction::Ingress => SpanKind::Server,
-                Direction::Egress => SpanKind::Client,
-            });
-        }
+        // dst_port takes priority, so skip the src_port lookup when it already matched.
+        let dst_listening = lookup_port(stats.dst_port);
+        let src_listening = !dst_listening && lookup_port(stats.src_port);
 
-        if lookup_port(flow_key.src_port) {
-            return Some(match stats.direction {
-                Direction::Egress => SpanKind::Server,
-                Direction::Ingress => SpanKind::Client,
-            });
-        }
-
-        None
+        classify_listening(src_listening, dst_listening)
     }
 
-    /// Rule 2: TCP Handshake Analysis using direction and flags
+    /// Rule 2: TCP Handshake Analysis using the first packet's flags
     ///
-    /// Handles all 6 possible first-packet scenarios during the 3-way handshake,
-    /// including late-start cases where Mermin begins observing mid-handshake.
+    /// Returns the role of **source**: SYN and the final ACK come from the client, SYN-ACK
+    /// from the server. The capture hook (ingress or egress) does not matter, because the
+    /// flags identify who sent the packet (source) regardless of where it was seen.
+    ///
+    /// Handles all three handshake packets as the first observed packet, including
+    /// late-start cases where Mermin begins observing mid-handshake.
     ///
     /// Note: Only examines the FIRST packet's flags (forward_tcp_flags). If Mermin
     /// starts observing mid-connection, this check will fail and fall through to
@@ -266,27 +334,13 @@ impl DirectionInferrer {
         // Pure ACK for third handshake packet - must not have other flags like PSH/FIN
         let is_ack_only = flags == TCP_FLAG_ACK;
 
-        // CLIENT cases - we are the connection initiator
-        //
-        // Case 1: Egress SYN - We sent initial SYN (packet 1, we are source)
-        // Case 2: Ingress SYN-ACK - We received server response (packet 2, we are destination)
-        // Case 3: Egress ACK - We sent final ACK (packet 3, we are source)
-        if (stats.direction == Direction::Egress && is_syn_only)
-            || (stats.direction == Direction::Ingress && is_syn_ack)
-            || (stats.direction == Direction::Egress && is_ack_only)
-        {
+        // The initial SYN (packet 1) and the final ACK (packet 3) are sent by the client.
+        if is_syn_only || is_ack_only {
             return Some(SpanKind::Client);
         }
 
-        // SERVER cases - we are accepting the connection
-        //
-        // Case 4: Ingress SYN - We received initial SYN (packet 1, we are destination)
-        // Case 5: Egress SYN-ACK - We sent SYN-ACK response (packet 2, we are source)
-        // Case 6: Ingress ACK - We received final ACK (packet 3, we are destination)
-        if (stats.direction == Direction::Ingress && is_syn_only)
-            || (stats.direction == Direction::Egress && is_syn_ack)
-            || (stats.direction == Direction::Ingress && is_ack_only)
-        {
+        // The SYN-ACK (packet 2) is sent by the server.
+        if is_syn_ack {
             return Some(SpanKind::Server);
         }
 
@@ -299,15 +353,16 @@ impl DirectionInferrer {
     /// If one port is ephemeral and the other is not, the ephemeral port is the client.
     /// If both are ephemeral (or both are well-known), uses higher port as tiebreaker.
     ///
-    /// Returns the appropriate SpanKind based on whether the source is the client or server.
+    /// Takes the first packet's ports and returns the role of **source**, based on
+    /// whether source is the client or server.
     ///
     /// Note: Linux default is 32768-60999 (/proc/sys/net/ipv4/ip_local_port_range).
     /// IANA standard is 49152-65535. We use 32768 to match actual Linux behavior.
-    fn check_ephemeral_port(flow_key: &FlowKey) -> Option<SpanKind> {
+    fn check_ephemeral_port(src_port: u16, dst_port: u16) -> Option<SpanKind> {
         const EPHEMERAL_PORT_START: u16 = 32768;
 
-        let src_is_ephemeral = flow_key.src_port >= EPHEMERAL_PORT_START;
-        let dst_is_ephemeral = flow_key.dst_port >= EPHEMERAL_PORT_START;
+        let src_is_ephemeral = src_port >= EPHEMERAL_PORT_START;
+        let dst_is_ephemeral = dst_port >= EPHEMERAL_PORT_START;
 
         match (src_is_ephemeral, dst_is_ephemeral) {
             // Source is client (ephemeral), destination is server (well-known)
@@ -316,9 +371,9 @@ impl DirectionInferrer {
             (false, true) => Some(SpanKind::Server),
             (true, true) => {
                 // Both ephemeral: use higher port as tiebreaker
-                if flow_key.src_port > flow_key.dst_port {
+                if src_port > dst_port {
                     Some(SpanKind::Client)
-                } else if flow_key.dst_port > flow_key.src_port {
+                } else if dst_port > src_port {
                     Some(SpanKind::Server)
                 } else {
                     None
@@ -328,10 +383,12 @@ impl DirectionInferrer {
         }
     }
 
-    /// Rule 4: ICMP Type-Based Logic using direction and message type
+    /// Rule 4: ICMP Type-Based Logic using the message type
     ///
-    /// Handles both normal and late-start scenarios by combining ICMP message type
-    /// (request vs reply) with packet direction (egress vs ingress).
+    /// Requests are sent by the client and replies by the server, so the first packet's
+    /// message type identifies the role of source regardless of the capture hook.
+    ///
+    /// Returns the role of **source**.
     fn check_icmp_type(stats: &FlowStats) -> Option<SpanKind> {
         let icmp_type = stats.icmp_type;
         let is_icmpv6 = stats.protocol == IpProto::Ipv6Icmp;
@@ -354,17 +411,11 @@ impl DirectionInferrer {
             )
         };
 
-        // CLIENT: Egress Request (we sent a request) or Ingress Reply (we received a reply)
-        if (stats.direction == Direction::Egress && is_request)
-            || (stats.direction == Direction::Ingress && is_reply)
-        {
+        if is_request {
             return Some(SpanKind::Client);
         }
 
-        // SERVER: Ingress Request (we received a request) or Egress Reply (we sent a reply)
-        if (stats.direction == Direction::Ingress && is_request)
-            || (stats.direction == Direction::Egress && is_reply)
-        {
+        if is_reply {
             return Some(SpanKind::Server);
         }
 
@@ -426,114 +477,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_tcp_handshake_client_egress_syn() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Egress;
-        stats.forward_tcp_flags = 0x02;
+    // Rules 2 and 4 identify the role of source, so the capture hook
+    // must not change the answer.
 
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Client));
+    #[test]
+    fn test_tcp_handshake_syn_source_is_client() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Tcp);
+            stats.direction = direction;
+            stats.forward_tcp_flags = 0x02;
+
+            let result = DirectionInferrer::check_tcp_handshake(&stats);
+            assert_eq!(result, Some(SpanKind::Client), "direction={direction:?}");
+        }
     }
 
     #[test]
-    fn test_tcp_handshake_client_ingress_syn_ack() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Ingress;
-        stats.forward_tcp_flags = 0x12;
+    fn test_tcp_handshake_syn_ack_source_is_server() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Tcp);
+            stats.direction = direction;
+            stats.forward_tcp_flags = 0x12;
 
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Client));
+            let result = DirectionInferrer::check_tcp_handshake(&stats);
+            assert_eq!(result, Some(SpanKind::Server), "direction={direction:?}");
+        }
     }
 
     #[test]
-    fn test_tcp_handshake_client_egress_ack() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Egress;
-        stats.forward_tcp_flags = 0x10;
+    fn test_tcp_handshake_final_ack_source_is_client() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Tcp);
+            stats.direction = direction;
+            stats.forward_tcp_flags = 0x10;
 
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Client));
-    }
-
-    #[test]
-    fn test_tcp_handshake_server_ingress_syn() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Ingress;
-        stats.forward_tcp_flags = 0x02;
-
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Server));
-    }
-
-    #[test]
-    fn test_tcp_handshake_server_egress_syn_ack() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Egress;
-        stats.forward_tcp_flags = 0x12;
-
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Server));
-    }
-
-    #[test]
-    fn test_tcp_handshake_server_ingress_ack() {
-        let mut stats = create_test_stats(IpProto::Tcp);
-        stats.direction = Direction::Ingress;
-        stats.forward_tcp_flags = 0x10;
-
-        let result = DirectionInferrer::check_tcp_handshake(&stats);
-        assert_eq!(result, Some(SpanKind::Server));
+            let result = DirectionInferrer::check_tcp_handshake(&stats);
+            assert_eq!(result, Some(SpanKind::Client), "direction={direction:?}");
+        }
     }
 
     #[test]
     fn test_ephemeral_port_client() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 50000;
-        flow_key.dst_port = 80;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(50000, 80);
         assert_eq!(result, Some(SpanKind::Client));
     }
 
     #[test]
-    fn test_icmp_client_egress_request() {
-        let mut stats = create_test_stats(IpProto::Icmp);
-        stats.direction = Direction::Egress;
-        stats.icmp_type = ICMP_ECHO_REQUEST;
+    fn test_icmp_request_source_is_client() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Icmp);
+            stats.direction = direction;
+            stats.icmp_type = ICMP_ECHO_REQUEST;
 
-        let result = DirectionInferrer::check_icmp_type(&stats);
-        assert_eq!(result, Some(SpanKind::Client));
+            let result = DirectionInferrer::check_icmp_type(&stats);
+            assert_eq!(result, Some(SpanKind::Client), "direction={direction:?}");
+        }
     }
 
     #[test]
-    fn test_icmp_client_ingress_reply() {
-        let mut stats = create_test_stats(IpProto::Icmp);
-        stats.direction = Direction::Ingress;
-        stats.icmp_type = ICMP_ECHO_REPLY;
+    fn test_icmp_reply_source_is_server() {
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let mut stats = create_test_stats(IpProto::Icmp);
+            stats.direction = direction;
+            stats.icmp_type = ICMP_ECHO_REPLY;
 
-        let result = DirectionInferrer::check_icmp_type(&stats);
-        assert_eq!(result, Some(SpanKind::Client));
-    }
-
-    #[test]
-    fn test_icmp_server_ingress_request() {
-        let mut stats = create_test_stats(IpProto::Icmp);
-        stats.direction = Direction::Ingress;
-        stats.icmp_type = ICMP_ECHO_REQUEST;
-
-        let result = DirectionInferrer::check_icmp_type(&stats);
-        assert_eq!(result, Some(SpanKind::Server));
-    }
-
-    #[test]
-    fn test_icmp_server_egress_reply() {
-        let mut stats = create_test_stats(IpProto::Icmp);
-        stats.direction = Direction::Egress;
-        stats.icmp_type = ICMP_ECHO_REPLY;
-
-        let result = DirectionInferrer::check_icmp_type(&stats);
-        assert_eq!(result, Some(SpanKind::Server));
+            let result = DirectionInferrer::check_icmp_type(&stats);
+            assert_eq!(result, Some(SpanKind::Server), "direction={direction:?}");
+        }
     }
 
     #[test]
@@ -548,51 +558,31 @@ mod tests {
 
     #[test]
     fn test_port_heuristic_higher_source() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 50000;
-        flow_key.dst_port = 80;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(50000, 80);
         assert_eq!(result, Some(SpanKind::Client));
     }
 
     #[test]
     fn test_port_heuristic_higher_destination() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 80;
-        flow_key.dst_port = 50000;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(80, 50000);
         assert_eq!(result, Some(SpanKind::Server));
     }
 
     #[test]
     fn test_port_heuristic_both_ephemeral() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 50000;
-        flow_key.dst_port = 51000;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(50000, 51000);
         assert_eq!(result, Some(SpanKind::Server));
     }
 
     #[test]
     fn test_port_heuristic_both_well_known() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 80;
-        flow_key.dst_port = 443;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(80, 443);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_port_heuristic_equal_ports() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 8080;
-        flow_key.dst_port = 8080;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(8080, 8080);
         assert!(result.is_none());
     }
 
@@ -638,11 +628,323 @@ mod tests {
 
     #[test]
     fn test_both_ports_well_known() {
-        let mut flow_key = FlowKey::default();
-        flow_key.src_port = 80;
-        flow_key.dst_port = 443;
-
-        let result = DirectionInferrer::check_ephemeral_port(&flow_key);
+        let result = DirectionInferrer::check_ephemeral_port(80, 443);
         assert!(result.is_none());
+    }
+
+    // ---- Source role is independent of the hook; local role follows the hook (issue #639) ----
+
+    const LOWER_IP: [u8; 16] = [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const HIGHER_IP: [u8; 16] = [10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const CLIENT_PORT: u16 = 50000;
+    const SERVER_PORT: u16 = 80;
+
+    /// Stats for a first packet sent by the lower IP's endpoint (the server, port 80) or
+    /// by the higher IP's endpoint (the client, ephemeral port). Which IP is lower must
+    /// not matter to the result: `FlowStats` keeps the packet's original orientation.
+    fn stats_with_first_packet(
+        protocol: IpProto,
+        source_is_lower_ip: bool,
+        direction: Direction,
+    ) -> FlowStats {
+        let mut stats = create_test_stats(protocol);
+        stats.direction = direction;
+        if source_is_lower_ip {
+            stats.src_ip = LOWER_IP;
+            stats.dst_ip = HIGHER_IP;
+            stats.src_port = SERVER_PORT;
+            stats.dst_port = CLIENT_PORT;
+        } else {
+            stats.src_ip = HIGHER_IP;
+            stats.dst_ip = LOWER_IP;
+            stats.src_port = CLIENT_PORT;
+            stats.dst_port = SERVER_PORT;
+        }
+        stats
+    }
+
+    /// Expected local role when `source.*` has role `source_role`, written out per case
+    /// instead of reusing the implementation's helpers.
+    ///
+    /// The local endpoint is the source on an egress hook and the destination on
+    /// ingress.
+    fn expected_local_role(source_role: &SpanKind, direction: Direction) -> SpanKind {
+        let destination_role = match source_role {
+            SpanKind::Client => SpanKind::Server,
+            SpanKind::Server => SpanKind::Client,
+            other => other.clone(),
+        };
+        match direction {
+            Direction::Egress => source_role.clone(),
+            Direction::Ingress => destination_role,
+        }
+    }
+
+    const BOTH_DIRECTIONS: [Direction; 2] = [Direction::Egress, Direction::Ingress];
+    const BOTH_ORIENTATIONS: [bool; 2] = [true, false];
+
+    #[test]
+    fn test_source_role_is_independent_of_capture_hook() {
+        // A capture point does not have to be an endpoint, so whether the first packet
+        // was seen on an ingress or an egress hook must never change the source's role.
+        for flags in [0x02, 0x12, 0x10] {
+            let roles: Vec<_> = BOTH_DIRECTIONS
+                .iter()
+                .map(|&direction| {
+                    let mut stats = stats_with_first_packet(IpProto::Tcp, false, direction);
+                    stats.forward_tcp_flags = flags;
+                    DirectionInferrer::check_tcp_handshake(&stats)
+                })
+                .collect();
+            assert_eq!(roles[0], roles[1], "flags={flags:#x}");
+        }
+    }
+
+    #[test]
+    fn test_flip_role() {
+        assert_eq!(flip_role(&SpanKind::Client), SpanKind::Server);
+        assert_eq!(flip_role(&SpanKind::Server), SpanKind::Client);
+        assert_eq!(flip_role(&SpanKind::Internal), SpanKind::Internal);
+    }
+
+    #[test]
+    fn test_issue_639_syn_sent_by_higher_ip() {
+        // The client has the higher IP and sends the SYN, so source.* is the client and the
+        // span is CLIENT / Forward. Before the
+        // fix source.* was the lower IP (the server) and the span was reported as CLIENT.
+        // This holds on either hook, e.g. at a switch that only sees the packet in transit.
+        for direction in BOTH_DIRECTIONS {
+            let mut stats = stats_with_first_packet(IpProto::Tcp, false, direction);
+            stats.forward_tcp_flags = 0x02;
+
+            let source = DirectionInferrer::check_tcp_handshake(&stats).unwrap();
+
+            assert_eq!(source, SpanKind::Client, "direction={direction:?}");
+            assert_eq!(
+                FlowDirection::from(source),
+                FlowDirection::Forward,
+                "direction={direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_issue_639_syn_ack_source_is_lower_ip() {
+        // The server (lower IP) sends the first packet seen, a SYN-ACK (e.g. Mermin
+        // started mid-handshake). source.* is the server: SERVER / Reverse.
+        for direction in BOTH_DIRECTIONS {
+            let mut stats = stats_with_first_packet(IpProto::Tcp, true, direction);
+            stats.forward_tcp_flags = 0x12;
+
+            let source = DirectionInferrer::check_tcp_handshake(&stats).unwrap();
+
+            assert_eq!(source, SpanKind::Server, "direction={direction:?}");
+            assert_eq!(
+                FlowDirection::from(source),
+                FlowDirection::Reverse,
+                "direction={direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_local_role_follows_capture_hook() {
+        // Client sends the SYN. Seen leaving the client (egress) the local side of the
+        // hook is the client; seen arriving at the server (ingress) it is the server.
+        // The source (the client) is the same either way.
+        let mut egress = stats_with_first_packet(IpProto::Tcp, false, Direction::Egress);
+        egress.forward_tcp_flags = 0x02;
+        let source = DirectionInferrer::check_tcp_handshake(&egress).unwrap();
+        assert_eq!(source, SpanKind::Client);
+        assert_eq!(local_role(&source, egress.direction), SpanKind::Client);
+
+        let mut ingress = stats_with_first_packet(IpProto::Tcp, false, Direction::Ingress);
+        ingress.forward_tcp_flags = 0x02;
+        let source = DirectionInferrer::check_tcp_handshake(&ingress).unwrap();
+        assert_eq!(source, SpanKind::Client);
+        assert_eq!(local_role(&source, ingress.direction), SpanKind::Server);
+
+        // Internal has no local role either.
+        for direction in BOTH_DIRECTIONS {
+            assert_eq!(
+                local_role(&SpanKind::Internal, direction),
+                SpanKind::Internal
+            );
+        }
+    }
+
+    #[test]
+    fn test_rule2_roles_for_every_handshake_position() {
+        // (first-packet flags, role of source)
+        let positions = [
+            (0x02, SpanKind::Client), // SYN
+            (0x12, SpanKind::Server), // SYN-ACK
+            (0x10, SpanKind::Client), // final ACK
+        ];
+
+        for (flags, source_role) in positions {
+            for direction in BOTH_DIRECTIONS {
+                for lower in BOTH_ORIENTATIONS {
+                    let mut stats = stats_with_first_packet(IpProto::Tcp, lower, direction);
+                    stats.forward_tcp_flags = flags;
+
+                    let source = DirectionInferrer::check_tcp_handshake(&stats)
+                        .expect("handshake packet must be classified");
+
+                    assert_eq!(
+                        source, source_role,
+                        "flags={flags:#x} direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                    assert_eq!(
+                        local_role(&source, stats.direction),
+                        expected_local_role(&source_role, direction),
+                        "flags={flags:#x} direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rule4_roles_for_icmp_request_and_reply() {
+        let cases = [
+            (IpProto::Icmp, ICMP_ECHO_REQUEST, SpanKind::Client),
+            (IpProto::Icmp, ICMP_ECHO_REPLY, SpanKind::Server),
+            (IpProto::Ipv6Icmp, ICMPV6_ECHO_REQUEST, SpanKind::Client),
+            (IpProto::Ipv6Icmp, ICMPV6_ECHO_REPLY, SpanKind::Server),
+        ];
+
+        for (protocol, icmp_type, source_role) in cases {
+            for direction in BOTH_DIRECTIONS {
+                for lower in BOTH_ORIENTATIONS {
+                    let mut stats = stats_with_first_packet(protocol, lower, direction);
+                    stats.icmp_type = icmp_type;
+
+                    let source = DirectionInferrer::check_icmp_type(&stats)
+                        .expect("request/reply must be classified");
+
+                    assert_eq!(
+                        source, source_role,
+                        "type={icmp_type} direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                    assert_eq!(
+                        local_role(&source, stats.direction),
+                        expected_local_role(&source_role, direction),
+                        "type={icmp_type} direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rule3_uses_first_packet_ports_for_either_source() {
+        // The first packet's ports decide: the ephemeral side is source when it is
+        // the client, regardless of which IP is lower.
+        for lower in BOTH_ORIENTATIONS {
+            let stats = stats_with_first_packet(IpProto::Tcp, lower, Direction::Egress);
+            let source = DirectionInferrer::check_ephemeral_port(stats.src_port, stats.dst_port);
+
+            // Lower IP sends from port 80 (server); higher IP sends from port 50000 (client).
+            let expected = if lower {
+                SpanKind::Server
+            } else {
+                SpanKind::Client
+            };
+            assert_eq!(source, Some(expected), "source_is_lower_ip={lower}");
+        }
+    }
+
+    #[test]
+    fn test_rule1_classify_listening_table() {
+        // A packet addressed to a listening port was sent by a client; a packet sent from
+        // a listening port was sent by a server.
+        assert_eq!(classify_listening(false, true), Some(SpanKind::Client));
+        assert_eq!(classify_listening(true, false), Some(SpanKind::Server));
+        assert_eq!(classify_listening(false, false), None);
+        // dst_port takes priority when both ports are listening.
+        assert_eq!(classify_listening(true, true), Some(SpanKind::Client));
+    }
+
+    /// The original Rule 1 table, which returned the role of the endpoint on the local
+    /// side of the hook and so depended on the hook direction.
+    fn legacy_rule1_local_side_role(
+        src_listening: bool,
+        dst_listening: bool,
+        direction: Direction,
+    ) -> Option<SpanKind> {
+        if dst_listening {
+            return Some(match direction {
+                Direction::Ingress => SpanKind::Server,
+                Direction::Egress => SpanKind::Client,
+            });
+        }
+        if src_listening {
+            return Some(match direction {
+                Direction::Egress => SpanKind::Server,
+                Direction::Ingress => SpanKind::Client,
+            });
+        }
+        None
+    }
+
+    #[test]
+    fn test_rule1_source_role_matches_legacy_hook_based_table() {
+        // Dropping the hook direction from Rule 1 must not change any outcome: the legacy
+        // table's local-side role, translated back to source (the local side is the source
+        // on egress and the destination on ingress), is always the source role that
+        // `classify_listening` returns.
+        for direction in BOTH_DIRECTIONS {
+            for src_listening in [false, true] {
+                for dst_listening in [false, true] {
+                    let legacy_source =
+                        legacy_rule1_local_side_role(src_listening, dst_listening, direction).map(
+                            |local| match direction {
+                                Direction::Egress => local,
+                                Direction::Ingress => flip_role(&local),
+                            },
+                        );
+
+                    assert_eq!(
+                        classify_listening(src_listening, dst_listening),
+                        legacy_source,
+                        "src_listening={src_listening} dst_listening={dst_listening} \
+                         direction={direction:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rule1_roles_for_either_source() {
+        // A listening port on destination means source is the client; a listening port on
+        // source means source is the server.
+        let cases = [
+            (false, true, SpanKind::Client),
+            (true, false, SpanKind::Server),
+        ];
+
+        for (src_listening, dst_listening, source_role) in cases {
+            for direction in BOTH_DIRECTIONS {
+                for lower in BOTH_ORIENTATIONS {
+                    let stats = stats_with_first_packet(IpProto::Tcp, lower, direction);
+                    let source = classify_listening(src_listening, dst_listening)
+                        .expect("listening port must be classified");
+
+                    assert_eq!(
+                        source, source_role,
+                        "src_listening={src_listening} dst_listening={dst_listening} \
+                         direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                    assert_eq!(
+                        local_role(&source, stats.direction),
+                        expected_local_role(&source_role, direction),
+                        "src_listening={src_listening} dst_listening={dst_listening} \
+                         direction={direction:?} source_is_lower_ip={lower}"
+                    );
+                }
+            }
+        }
     }
 }
