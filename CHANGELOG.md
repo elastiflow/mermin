@@ -1,3 +1,13 @@
+## [v0.5.6] - 2026-11-30
+
+### Bug Fixes
+
+- **deps:** Update rust crate tokio to 1.51.6 [security] (#632)
+
+[v0.5.5..v0.5.6](https://github.com/elastiflow/mermin/compare/v0.5.5...v0.5.6)
+
+
+
 ## [v0.5.5] - 2026-11-29
 
 ### Bug Fixes
