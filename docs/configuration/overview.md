@@ -143,14 +143,13 @@ eBPF packet parsing. See [Network Packet Parser](reference/network-packet-parser
 parser {
   geneve_port   = 6081
   vxlan_port    = 4789
-  wireguard_port = 51820
 }
 ```
 
 ### Discovery
 
 Interfaces and Kubernetes discovery. See [Network Interface Discovery](reference/network-interface-discovery.md) and [Kubernetes Informers](reference/kubernetes-informer-discovery.md).
-If you omit `interfaces`, built-in defaults target CNI interfaces (e.g. `veth*`, `tunl*`, `vxlan*`, `cali*`, `cilium_*`). The example below overrides with physical interfaces:
+If you omit `interfaces`, built-in defaults target pod interfaces (e.g. `veth*`, `cali*`, `cilium_*`). The example below overrides with physical interfaces:
 
 ```hcl
 discovery "instrument" {

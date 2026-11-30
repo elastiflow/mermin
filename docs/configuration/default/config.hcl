@@ -32,8 +32,7 @@ pipeline {
 parser {
   # Tunnel port detection (IANA defaults shown)
   geneve_port    = 6081  # IANA default for Geneve
-  vxlan_port     = 4789  # IANA default for VXLAN
-  wireguard_port = 51820 # IANA default for WireGuard
+  vxlan_port     = 4789  # IANA default for VXLAN. Linux Flannel uses 8472
 }
 
 discovery "instrument" {
@@ -41,17 +40,17 @@ discovery "instrument" {
   #
   # Supports literal names, glob patterns (*, ?), and regex (/pattern/)
   #
-  # Default strategy (if not specified): Complete visibility without duplication
-  # - veth* for same-node pod-to-pod traffic
-  # - CNI-specific tunnel/overlay interfaces for inter-node traffic
-  # - Does NOT monitor physical interfaces (eth*, ens*) to avoid duplication
+  # Default strategy (if not specified): each pod packet is counted once
+  # - veth* for pod traffic on each node (inter-node traffic is seen on both nodes' veths)
+  # - Does NOT monitor tunnel devices (vxlan*, flannel*, tunl*) or physical interfaces (eth*, ens*),
+  #   because they carry the same packets and would count them twice
   #
   # Visibility strategies:
   #
-  # 1. Complete visibility (DEFAULT - recommended for most deployments):
-  #    interfaces = ["veth*", "tunl*", "ip6tnl*", "vxlan*", "flannel*", "cali*", "cilium_*", "lxc*"]
-  #    ✅ Captures all traffic (same-node + inter-node, IPv4 + IPv6)
-  #    ✅ No flow duplication (avoids bridges and physical interfaces)
+  # 1. Pod interfaces (DEFAULT - recommended for most deployments):
+  #    interfaces = ["veth*", "cali*", "cilium_*", "lxc*"]
+  #    ✅ Captures all pod traffic (same-node + inter-node)
+  #    ✅ No flow duplication (avoids tunnel devices and physical interfaces)
   #    ⚠️  Higher overhead (many veth interfaces in large clusters)
   #
   # 2. Inter-node only (lower overhead, incomplete visibility):
@@ -61,7 +60,7 @@ discovery "instrument" {
   #
   # 3. Custom CNI-specific patterns:
   #    - Flannel: ["veth*", "flannel*", "cni*"]
-  #    - Calico:  ["veth*", "cali*", "tunl*", "ip6tnl*"]
+  #    - Calico:  ["veth*", "cali*"]
   #    - Cilium:  ["lxc*", "cilium_*"]
   #    - GKE:     ["gke*", "cilium_*", "lxc*"]
   #    - GKE Dataplane V2: ["gke*", "cilium_*", "lxc*"]
