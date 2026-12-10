@@ -243,10 +243,10 @@ discovery "instrument" {
   # interfaces = ["veth*"]
 
   # Flannel
-  # interfaces = ["veth*", "flannel*", "vxlan*"]
+  # interfaces = ["veth*"]
 
   # Calico
-  # interfaces = ["veth*", "cali*", "tunl*", "ip6tnl*"]
+  # interfaces = ["veth*", "cali*"]
 
   # Cilium
   # interfaces = ["veth*", "cilium_*", "lxc*"]
@@ -262,7 +262,7 @@ discovery "instrument" {
 Default:
 
 ```text
-"veth*", "tunl*", "ip6tnl*", "vxlan*", "flannel*", "cali*", "cilium_*", "lxc", "gke*", "eni*", "ovn-k8s*"
+"veth*", "cali*", "cilium_*", "lxc", "gke*", "eni*", "ovn-k8s*"
 ```
 
 **What you'll see**: All pod-to-pod traffic (inter-node and intra-node)\
@@ -270,14 +270,13 @@ Default:
 **Use cases**: Fine-tuning for specific CNI setups, reducing monitored interface count
 
 {% hint style="info" %}
-Mermin's goal is to show you pod-to-pod traffic which is exposed by Virtual Ethernet Devices, which match patterns like `"veth*", "gke*", "cali*"`. Currently, bridge interfaces like `"tun*"` or `flannel*` are ignored,
-because Mermin does not support parsing tunneled/encapsulated traffic. This feature will come very soon.
+Mermin's goal is to show you pod-to-pod traffic. The default `veth*` pattern sees it on each node. Tunnel devices (`flannel*`, `vxlan*`, `tunl*`) are not monitored by default, because they carry the same packets and would count them twice. Set `parser.vxlan_port` to match your CNI. Linux Flannel uses `8472` instead of the IANA default `4789`.
 {% endhint %}
 
 **Physical Interfaces Only:**
 
 {% hint style="warning" %}
-Most of the traffic on the physical interfaces will be ignored, because Mermin currently lacks support for tunneled/encapsulated traffic.
+On node uplinks (`eth*`), only tunneled flows (VXLAN/Geneve UDP ports) are deep-parsed into inner 5-tuples. Plain traffic on those interfaces is still tracked, but avoid monitoring both `veth*` and `eth*` for the same paths unless you need uplink-level tunnel metadata.
 {% endhint %}
 
 Monitor only physical network interfaces for inter-node traffic:

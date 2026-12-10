@@ -38,8 +38,8 @@
 //! eBPF/userspace compatibility.
 //!
 //! - [`FlowKey`]: Normalized 5-tuple for bidirectional flow aggregation (Community ID compatible)
-//! - [`FlowStats`]: Per-flow counters and metadata stored in eBPF maps (232 bytes)
-//! - [`FlowEvent`]: New-flow ring buffer event carrying the outermost key plus unparsed packet bytes (234 bytes)
+//! - [`FlowStats`]: Per-flow counters and metadata stored in eBPF maps (280 bytes)
+//! - [`FlowEvent`]: New-flow ring buffer event carrying the normalized key (38 bytes)
 
 pub mod ah;
 pub mod destopts;
@@ -325,7 +325,7 @@ unsafe impl aya::Pod for FlowKey {}
 /// Tracks bidirectional counters, timestamps, metadata, and process information.
 /// Only contains data that eBPF can parse (3-layer: Eth + IP + L4).
 /// Memory layout: includes TCP/ICMP fields (flattened) and process metadata (pid, comm).
-/// Breakdown: 112 (u64) + 32 (IP arrays) + 6 (MAC) + 36 (u32) + 6 (u16) + 20 (u8) + 4 (pid) + 16 (comm) = 232
+/// Breakdown: 112 (u64) + 64 (IP arrays) + 40 (u32) + 10 (u16) + 6 (MAC) + 22 (u8) + 2 (pad) + 4 (pid) + 16 (comm) + 4 (tail pad) = 280
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlowStats {
@@ -370,14 +370,18 @@ pub struct FlowStats {
     /// protocol == TCP)
     pub tcp_txn_rev_max_ns: u64,
 
-    // === 16-byte arrays - 32 bytes ===
+    // === 16-byte arrays - 64 bytes ===
     /// Source IP of the flow's first packet (not normalized). Exported as `source.address`;
     /// the endpoint that sent the first packet is the flow's source.
     pub src_ip: [u8; 16],
     /// Destination IP of the flow's first packet (not normalized)
     pub dst_ip: [u8; 16],
+    /// Outer source IP of the creating packet when the flow was decapsulated (VXLAN/Geneve)
+    pub tunnel_src_ip: [u8; 16],
+    /// Outer destination IP of the creating packet when the flow was decapsulated
+    pub tunnel_dst_ip: [u8; 16],
 
-    // === 4-byte aligned (u32) - 36 bytes ===
+    // === 4-byte aligned (u32) - 40 bytes ===
     /// Network interface index where flow was observed
     pub ifindex: u32,
     /// IPv6 Flow Label (forward direction, first seen per interval)
@@ -401,20 +405,26 @@ pub struct FlowStats {
     pub tcp_prev_fwd_gap_ns: u32,
     /// Previous reverse-to-forward gap in nanoseconds, clamped to `u32::MAX`
     pub tcp_prev_rev_gap_ns: u32,
+    /// VXLAN/Geneve VNI (only meaningful when tunnel_type != None)
+    pub tunnel_id: u32,
 
-    // === 2-byte aligned (u16) - 6 bytes ===
+    // === 2-byte aligned (u16) - 10 bytes ===
     /// EtherType
     pub ether_type: EtherType,
     /// Source port of the flow's first packet (not normalized); exported as `source.port`
     pub src_port: u16,
     /// Destination port of the flow's first packet (not normalized)
     pub dst_port: u16,
+    /// Outer UDP source port of the creating packet (only meaningful when tunnel_type != None)
+    pub tunnel_src_port: u16,
+    /// Outer UDP destination port of the creating packet (only meaningful when tunnel_type != None)
+    pub tunnel_dst_port: u16,
 
     // === 6-byte array (MAC address) - 6 bytes ===
     /// Source MAC address
     pub src_mac: [u8; 6],
 
-    // === 1-byte aligned (u8) - 20 bytes (11 base + 5 TCP + 4 ICMP) ===
+    // === 1-byte aligned (u8) - 22 bytes (11 base + 5 TCP + 4 ICMP + 2 tunnel) ===
     /// Direction: 0=egress, 1=ingress (TC hook attachment point)
     pub direction: Direction,
     /// IP version
@@ -457,6 +467,10 @@ pub struct FlowStats {
     pub reverse_icmp_type: u8,
     /// ICMP message code for reverse direction (only meaningful when protocol == ICMP or ICMPv6)
     pub reverse_icmp_code: u8,
+    /// Encapsulation eBPF removed to find the flow key (None for plain traffic)
+    pub tunnel_type: TunnelType,
+    /// Outer IP version (only meaningful when tunnel_type != None)
+    pub tunnel_ip_version: IpVersion,
 
     // === Process metadata - 20 bytes ===
     /// Process ID that created/connected this flow (0 if unknown)
@@ -526,7 +540,7 @@ impl FlowStats {
     /// # Examples
     ///
     /// ```
-    /// # use mermin_common::{FlowStats, ConnectionState, Direction, IpVersion};
+    /// # use mermin_common::{FlowStats, ConnectionState, Direction, IpVersion, TunnelType};
     /// # use mermin_common::eth::EtherType;
     /// # use mermin_common::ip::IpProto;
     /// # let mut stats = FlowStats {
@@ -547,7 +561,9 @@ impl FlowStats {
     /// #     tcp_state: ConnectionState::default(), forward_tcp_flags: 0,
     /// #     reverse_tcp_flags: 0, tcp_syn_sender: 0, icmp_type: 0, icmp_code: 0,
     /// #     reverse_icmp_type: 0, reverse_icmp_code: 0,
-    /// #     pid: 0, comm: [0; 16],
+    /// #     pid: 0, comm: [0; 16], tunnel_src_ip: [0; 16], tunnel_dst_ip: [0; 16],
+    /// #     tunnel_id: 0, tunnel_src_port: 0, tunnel_dst_port: 0,
+    /// #     tunnel_type: TunnelType::None, tunnel_ip_version: IpVersion::Unknown,
     /// # };
     /// stats.tcp_flags = FlowStats::TCP_FLAG_SYN | FlowStats::TCP_FLAG_ACK;
     ///
@@ -675,46 +691,15 @@ impl core::fmt::Display for ConnectionState {
 }
 
 /// Event sent from eBPF to userspace for each new flow.
-/// Contains the outermost FlowKey (for eBPF map lookups) plus UNPARSED packet data
-/// for deep parsing in userspace to extract innermost 5-tuple and tunnel metadata.
+/// Carries the normalized FlowKey (for FLOW_STATS map lookups).
+/// Tunnel headers are already decapsulated in eBPF, so no packet bytes are sent.
 ///
-/// Key Optimization: eBPF already parsed outer headers into FlowStats, so we only
-/// send the UNPARSED portion to avoid redundant parsing in userspace.
-///
-/// Memory layout: 234 bytes total (62 bytes saved vs naive approach!)
-/// - FlowKey: 38 bytes (outermost 5-tuple from eBPF)
-/// - snaplen: 2 bytes (total original packet length)
-/// - parsed_offset: 2 bytes (where unparsed data starts in original packet)
-/// - packet_data: 192 bytes (ONLY unparsed portion, for tunnel inner headers)
-///
-/// Example (Plain TCP/IPv4):
-/// - parsed_offset = 54 (Eth 14 + IPv4 20 + TCP 20 already in FlowStats)
-/// - packet_data = empty or just TCP payload (not needed for telemetry)
-///
-/// Example (VXLAN):
-/// - parsed_offset = 50 (Eth 14 + IPv4 20 + UDP 8 + VXLAN 8 already in FlowStats)
-/// - packet_data = inner Ethernet + inner IP + inner L4 (needs parsing!)
+/// Memory layout: 38 bytes total (FlowKey only).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlowEvent {
-    /// Outermost FlowKey extracted by eBPF's shallow parsing (Ethernet + IP + L4 only).
-    /// Used as key for FLOW_STATS map lookups.
-    /// Deep tunnel inspection happens in userspace using `packet_data`.
+    /// Normalized FlowKey of the new flow. Used as key for FLOW_STATS map lookups.
     pub flow_key: FlowKey,
-
-    /// Total length of original packet (before truncation).
-    pub snaplen: u16,
-
-    /// Byte offset where packet_data starts in the original packet.
-    /// Everything before this offset was already parsed by eBPF into FlowStats.
-    /// For plain traffic: equals header length (Eth + IP + L4)
-    /// For tunnels: equals outer header length (up to tunnel payload)
-    pub parsed_offset: u16,
-
-    /// Raw packet bytes starting from parsed_offset (up to 192 bytes).
-    /// For plain traffic: Usually empty (all headers already parsed).
-    /// For tunnels: Contains inner Ethernet + inner IP + inner L4 for deep parsing.
-    pub packet_data: [u8; 192],
 }
 
 #[cfg(feature = "user")]
@@ -902,6 +887,13 @@ mod tests {
             reverse_icmp_code: 0,
             pid: 0,
             comm: [0; 16],
+            tunnel_src_ip: [0; 16],
+            tunnel_dst_ip: [0; 16],
+            tunnel_id: 0,
+            tunnel_src_port: 0,
+            tunnel_dst_port: 0,
+            tunnel_type: TunnelType::None,
+            tunnel_ip_version: IpVersion::Unknown,
         }
     }
 
@@ -1308,13 +1300,12 @@ mod tests {
     /// 2. Alignment is consistent
     #[test]
     fn test_flow_stats_memory_layout() {
-        // Verify optimized memory layout (232 bytes)
-        // 112 (14 u64) + 32 (2 IP arrays) + 36 (9 u32) + 6 (3 u16) + 6 (MAC)
-        // + 20 (u8: 11 base + 5 TCP + 4 ICMP) + 4 (pid) + 16 (comm) = 232, no padding
+        // 112 (14 u64) + 64 (4 IP arrays) + 40 (10 u32) + 10 (5 u16) + 6 (MAC)
+        // + 22 (u8: 11 base + 5 TCP + 4 ICMP + 2 tunnel) + 2 (pad) + 4 (pid) + 16 (comm) + 4 (tail pad) = 280
         assert_eq!(
             size_of::<FlowStats>(),
-            232,
-            "FlowStats size MUST be 232 bytes for eBPF/userspace compatibility"
+            280,
+            "FlowStats size MUST be 280 bytes for eBPF/userspace compatibility"
         );
 
         // Verify alignment (critical for correct memory access in eBPF)
@@ -1332,11 +1323,11 @@ mod tests {
     /// so any size/alignment mismatch will cause parsing errors in userspace.
     #[test]
     fn test_flow_event_memory_layout() {
-        // Verify FlowEvent size: FlowKey(38) + snaplen(2) + parsed_offset(2) + packet_data(192) = 234
+        // Verify FlowEvent size: FlowKey(38)
         assert_eq!(
             size_of::<FlowEvent>(),
-            234,
-            "FlowEvent size MUST be 234 bytes for eBPF/userspace compatibility (62 bytes saved vs old design!)"
+            38,
+            "FlowEvent size MUST be 38 bytes for eBPF/userspace compatibility"
         );
 
         // Verify alignment (2-byte aligned, inherited from FlowKey)

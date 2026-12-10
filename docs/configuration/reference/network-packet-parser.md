@@ -1,12 +1,12 @@
 # Configure Parsing of Network Packet
 
-The parser configuration controls how Mermin's eBPF programs detect and parse tunneled traffic by specifying UDP ports for VXLAN, Geneve, and WireGuard.
+The parser configuration controls how Mermin's eBPF programs detect and parse tunneled traffic by specifying UDP ports for VXLAN and Geneve.
 
 ## Overview
 
 Mermin's parser configuration allows you to:
 
-- Specify UDP ports for tunnel protocol detection (VXLAN, Geneve, WireGuard)
+- Specify UDP ports for tunnel protocol detection (VXLAN, Geneve)
 - Match your CNI or overlay network's tunnel port settings so inner (pod) traffic is visible
 
 Correct port configuration ensures flows show inner source/destination (e.g., pod IPs) instead of only tunnel endpoints (node IPs). These settings do not add configurable parsing depth or IPv6 extension options; only tunnel ports are configurable.
@@ -18,7 +18,6 @@ parser {
   # Tunnel port detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -94,40 +93,6 @@ parser {
 }
 ```
 
-#### `wireguard_port`
-
-**Type:** Integer (port number) **Default:** `51820`
-
-UDP port number for WireGuard tunnel detection.
-
-**Description:**
-
-- [WireGuard](https://www.wireguard.com/) is a modern VPN protocol
-- Default port: 51820 (not IANA assigned, but widely adopted)
-- Used for secure site-to-site or pod-to-pod encrypted connections
-
-**When to customize:**
-
-- WireGuard configured with custom listen port
-- Multiple WireGuard tunnels with different ports
-- Security requirements for non-default ports
-
-**Example:**
-
-```hcl
-parser {
-  wireguard_port = 51820  # Default WireGuard port
-}
-```
-
-**Custom port example:**
-
-```hcl
-parser {
-  wireguard_port = 51821  # Custom WireGuard port
-}
-```
-
 ## How Tunnel Parsing Works
 
 ### Packet Processing Flow
@@ -138,7 +103,6 @@ parser {
 2. **Tunnel Type Detection**:
    - If port matches `vxlan_port` → Parse as VXLAN
    - If port matches `geneve_port` → Parse as Geneve
-   - If port matches `wireguard_port` → Parse as WireGuard
 3. **Inner Header Parsing**:
    - Extract encapsulated packet
    - Parse inner IP, TCP/UDP headers
@@ -195,16 +159,6 @@ parser {
 }
 ```
 
-### WireGuard Encryption
-
-If using WireGuard for pod-to-pod encryption:
-
-```hcl
-parser {
-  wireguard_port = 51820  # Default WireGuard
-}
-```
-
 ### NSX-T
 
 VMware NSX-T uses Geneve:
@@ -252,16 +206,6 @@ kubectl -n kube-system get configmap cilium-config -o yaml | grep -i geneve
 # Check NSX-T configuration documentation
 ```
 
-### Identifying WireGuard Port
-
-```bash
-# Check WireGuard configuration
-kubectl get configmap -n kube-system -o yaml | grep -i wireguard
-
-# Or check node configuration
-ssh node "sudo wg show"
-```
-
 ## Multiple Tunnel Types
 
 Some environments use multiple tunnel types simultaneously. Configure all relevant ports:
@@ -275,7 +219,6 @@ parser {
   geneve_port = 6081
 
   # WireGuard for encryption
-  wireguard_port = 51820
 }
 ```
 
@@ -349,7 +292,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -360,7 +302,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -371,7 +312,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -383,7 +323,6 @@ parser {
   # Tunnel protocol detection ports
   geneve_port = 6081      # Cilium, NSX-T (IANA standard)
   vxlan_port = 4789       # Flannel, Calico (IANA standard)
-  wireguard_port = 51820  # WireGuard VPN (default port)
 }
 ```
 
