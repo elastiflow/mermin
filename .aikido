@@ -1,0 +1,5 @@
+autofix:
+  pr_config:
+    auto_merge:
+      instructions: >
+        Only auto-merge patch-version dependency bumps that fix a high or critical issue.
