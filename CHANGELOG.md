@@ -1,3 +1,14 @@
+## [v0.5.6] - 2026-12-10
+
+### Bug Fixes
+
+- **deps:** Update rust crate tokio to 1.51.6 [security] (#632)
+- **deps:** Update rust crate serde_json to 1.0.157 [security] (#647)
+
+[v0.5.5..v0.5.6](https://github.com/elastiflow/mermin/compare/v0.5.5...v0.5.6)
+
+
+
 ## [v0.5.5] - 2026-11-29
 
 ### Bug Fixes
