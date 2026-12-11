@@ -234,7 +234,10 @@ impl SelectorRelationsManager {
             return self.extract_selector_generic(policy, rule);
         }
 
-        policy.spec.as_ref().map(|spec| spec.pod_selector.clone())
+        policy
+            .spec
+            .as_ref()
+            .map(|spec| spec.pod_selector.clone().unwrap_or_default())
     }
 
     fn extract_selector_from_service(

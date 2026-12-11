@@ -1073,11 +1073,11 @@ impl Attributor {
             .get_by_namespace::<NetworkPolicy>(&pod_namespace)
             .into_iter()
             .filter(|policy| {
-                policy
-                    .spec
-                    .as_ref()
-                    .map(|spec| spec.pod_selector.clone())
-                    .is_some_and(|selector| self.selector_matches(&selector, pod_labels))
+                policy.spec.as_ref().is_some_and(|spec| {
+                    spec.pod_selector
+                        .as_ref()
+                        .is_none_or(|selector| self.selector_matches(selector, pod_labels))
+                })
             })
             .collect();
 
@@ -1792,7 +1792,8 @@ mod tests {
 
     use super::*;
     use crate::k8s::{
-        owner_relations::OwnerRelationsRules, selector_relations::SelectorRelationRule,
+        owner_relations::{OwnerRelationsManager, OwnerRelationsRules},
+        selector_relations::SelectorRelationRule,
     };
 
     /// Creates a test pod with the given name, labels, and owner references
@@ -1886,11 +1887,10 @@ mod tests {
         }
     }
 
-    /// Creates a test NetworkPolicy with a pod selector
     fn create_test_network_policy(
         name: &str,
         namespace: &str,
-        pod_selector_labels: BTreeMap<String, String>,
+        pod_selector: Option<LabelSelector>,
     ) -> NetworkPolicy {
         NetworkPolicy {
             metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
@@ -1900,13 +1900,42 @@ mod tests {
                 ..Default::default()
             },
             spec: Some(k8s_openapi::api::networking::v1::NetworkPolicySpec {
-                pod_selector: LabelSelector {
-                    match_labels: Some(pod_selector_labels),
-                    ..Default::default()
-                },
+                pod_selector,
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn test_network_policy_omitted_pod_selector_applies_to_all_pods_in_namespace() {
+        use crate::k8s::{
+            owner_relations::{OwnerRelationsManager, OwnerRelationsRules},
+            selector::ResourceFilter,
+        };
+
+        let (network_policies_store, mut network_policies_writer) = reflector::store();
+        network_policies_writer.apply_watcher_event(&watcher::Event::Apply(
+            create_test_network_policy("match-all", "default", None),
+        ));
+
+        let attributor = Attributor {
+            resource_store: ResourceStore {
+                network_policies: network_policies_store,
+                ..mock_empty_store()
+            },
+            owner_relations_manager: OwnerRelationsManager::new(OwnerRelationsRules::default()),
+            selector_relations_manager: None,
+            filter: ResourceFilter::new(vec![]),
+            ip_index: Arc::new(ArcSwap::new(Arc::new(HashMap::new()))),
+        };
+
+        let pod = create_test_pod("any-pod", "default", BTreeMap::new(), None);
+        let policies = attributor
+            .get_network_policies_for_pod(&pod)
+            .expect("policy lookup should succeed");
+
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].metadata.name.as_deref(), Some("match-all"));
     }
 
     /// High-level integration test that proves both owner relations and selector relations
@@ -1961,8 +1990,14 @@ mod tests {
 
         // Create resources that select the pod via labels
         let service = create_test_service("web-service", namespace, pod_labels.clone());
-        let network_policy =
-            create_test_network_policy("web-policy", namespace, pod_labels.clone());
+        let network_policy = create_test_network_policy(
+            "web-policy",
+            namespace,
+            Some(LabelSelector {
+                match_labels: Some(pod_labels.clone()),
+                ..Default::default()
+            }),
+        );
 
         // Setup: Create ResourceStore with test data
         // Note: In a real implementation, we would populate actual reflector stores
