@@ -8,7 +8,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::connect::HttpConnector;
 use opentelemetry::global;
-use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig, WithTonicConfig};
+use opentelemetry_otlp::{
+    Protocol, RetryPolicy, WithExportConfig, WithHttpConfig, WithTonicConfig,
+};
 use opentelemetry_sdk::{
     Resource,
     propagation::TraceContextPropagator,
@@ -171,9 +173,12 @@ impl ProviderBuilder {
         }
 
         let exporter = match options.protocol {
-            ExporterProtocol::Grpc => {
-                Self::build_grpc_exporter(uri, tls_config.as_ref(), headers.as_ref())?
-            }
+            ExporterProtocol::Grpc => Self::build_grpc_exporter(
+                uri,
+                tls_config.as_ref(),
+                headers.as_ref(),
+                options.max_export_timeout,
+            )?,
             ExporterProtocol::HttpBinary => Self::build_http_exporter(
                 endpoint,
                 tls_config.as_ref(),
@@ -312,10 +317,17 @@ impl ProviderBuilder {
         Ok(Some(config_builder.with_no_client_auth()))
     }
 
+    /// Retries transient export failures until the exporter's timeout.
+    fn retry_policy() -> RetryPolicy {
+        // The default of 3 retries gives up after about a second, less than a collector restart.
+        RetryPolicy::default().with_max_retries(usize::MAX)
+    }
+
     fn build_grpc_exporter(
         uri: Uri,
         tls_config: Option<&ClientConfig>,
         headers: Option<&HashMap<String, String>>,
+        max_export_timeout: std::time::Duration,
     ) -> Result<opentelemetry_otlp::SpanExporter, OtlpError> {
         let channel = match tls_config {
             None => Channel::builder(uri).connect_lazy(),
@@ -336,7 +348,9 @@ impl ProviderBuilder {
         let mut builder = opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
             .with_channel(channel)
-            .with_protocol(Protocol::Grpc);
+            .with_protocol(Protocol::Grpc)
+            .with_timeout(max_export_timeout)
+            .with_retry_policy(Self::retry_policy());
 
         if let Some(headers) = headers {
             let metadata = Self::headers_to_grpc_metadata(headers)?;
@@ -369,6 +383,7 @@ impl ProviderBuilder {
             .with_endpoint(endpoint)
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(timeout)
+            .with_retry_policy(Self::retry_policy())
             .with_http_client(http_client);
 
         if let Some(headers) = headers {
@@ -713,12 +728,88 @@ pub fn init_bootstrap_logger(cli: &Cli) -> LogReloadHandles {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, io::Write};
+    use std::{
+        collections::HashMap,
+        io::Write,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
+    use opentelemetry::trace::{Span, Tracer, TracerProvider};
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTraceServiceRequest, ExportTraceServiceResponse,
+        trace_service_server::{TraceService, TraceServiceServer},
+    };
     use tempfile::NamedTempFile;
+    use tonic::transport::server::TcpIncoming;
 
     use super::*;
-    use crate::otlp::opts::{AuthOptions, TlsOptions};
+    use crate::{
+        metrics::{
+            labels::ExportStatus,
+            opts::MetricsOptions,
+            registry::{EXPORT_FLOW_SPANS_TOTAL, HistogramBucketConfig, init_registry},
+        },
+        otlp::opts::{AuthOptions, TlsOptions},
+    };
+
+    #[derive(Clone, Default)]
+    struct FakeCollector {
+        failures_left: Arc<AtomicUsize>,
+        received_spans: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl TraceService for FakeCollector {
+        async fn export(
+            &self,
+            request: tonic::Request<ExportTraceServiceRequest>,
+        ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+            if self
+                .failures_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(tonic::Status::unavailable("collector restarting"));
+            }
+            let spans = request
+                .into_inner()
+                .resource_spans
+                .iter()
+                .flat_map(|r| &r.scope_spans)
+                .map(|s| s.spans.len())
+                .sum();
+            self.received_spans.fetch_add(spans, Ordering::SeqCst);
+            Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+        }
+    }
+
+    /// Exports `count` spans through the real OTLP pipeline and waits for the flush.
+    async fn export_spans(
+        options: OtlpExportOptions,
+        count: usize,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        init_registry(
+            true,
+            HistogramBucketConfig::from(&MetricsOptions::default()),
+        )
+        .unwrap();
+        let provider = ProviderBuilder::new(Resource::builder_empty().build())
+            .with_otlp_exporter(options)
+            .await
+            .unwrap()
+            .build();
+        let tracer = provider.tracer("test");
+        for _ in 0..count {
+            tracer.start("flow").end();
+        }
+        provider.force_flush()
+    }
+
+    fn otlp_error_spans() -> u64 {
+        EXPORT_FLOW_SPANS_TOTAL
+            .with_label_values(&[ExporterName::Otlp.as_str(), ExportStatus::Error.as_str()])
+            .get()
+    }
 
     fn create_test_cert_file(content: &[u8]) -> NamedTempFile {
         let mut file = NamedTempFile::new().expect("Failed to create temp file");
@@ -773,6 +864,40 @@ pqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/abcdefghijklmnop
 qrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/abcdefghijklmnopq
 rstuvwxyz
 -----END PRIVATE KEY-----";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_grpc_export_retries_until_collector_returns() {
+        let collector = FakeCollector::default();
+        collector.failures_left.store(5, Ordering::SeqCst);
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut options = default_opts();
+        options.endpoint = format!("http://{}", incoming.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(collector.clone()))
+                .serve_with_incoming(incoming),
+        );
+
+        let result = export_spans(options, 10).await;
+
+        assert_eq!(collector.received_spans.load(Ordering::SeqCst), 10);
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_export_cut_off_by_max_export_timeout_counts_as_error() {
+        // The kernel completes the handshake, but nothing ever answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut options = default_opts();
+        options.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        options.max_export_timeout = std::time::Duration::from_millis(200);
+        let errors_before = otlp_error_spans();
+
+        let result = export_spans(options, 10).await;
+
+        assert!(result.is_err());
+        assert_eq!(otlp_error_spans() - errors_before, 10);
+    }
 
     #[tokio::test]
     async fn test_grpc_http_endpoint_no_tls() {

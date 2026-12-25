@@ -273,9 +273,13 @@ A full configuration example can be found in the [Default Configuration](../defa
 
   Maximum time for export operation including retries.
 
+  When the collector is unreachable or answers with a transient error such as gRPC `UNAVAILABLE`, Mermin retries the batch with exponential backoff (100ms, doubling up to 1.6s) until this timeout. The batch is then dropped and counted in `mermin_export_flow_spans_total{exporter="otlp",status="error"}`. With `protocol = "http_binary"`, retries also stop at `timeout`, so raise both. A batch that is in flight when the collector's connection is cut is not retried.
+
   **Type:** Duration
 
   **Default:** `"10s"`
+
+  **Tuning:** Set it longer than a collector restart takes, and size `max_queue_size` to hold the spans produced in that time.
 
   **Example:** High-latency networks or slow backends
 
