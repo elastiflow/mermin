@@ -75,6 +75,7 @@ aya-build = { workspace = true }
 common-build = { path = "../common-build" }
 
 [dev-dependencies]
+opentelemetry-proto = { version = "=0.33.0", default-features = false, features = ["gen-tonic", "trace"] }
 serde_yaml = "0.9.34"
 socket2 = "0.5"
 tempfile = "3.8"

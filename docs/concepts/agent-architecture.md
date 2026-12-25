@@ -215,8 +215,8 @@ If a Mermin agent crashes or is terminated:
 If the OTLP backend is unavailable:
 
 - **Queuing**: Flows are queued up to `max_queue_size`
-- **Backpressure**: If queue fills, oldest flows are dropped (not newest)
-- **Automatic Retry**: Mermin retries failed exports with exponential backoff
+- **Backpressure**: If queue fills, new flows are dropped
+- **Automatic Retry**: Mermin retries failed exports with exponential backoff for up to `max_export_timeout`, then drops the batch
 - **Graceful Degradation**: Agent continues capturing flows
 
 ## Comparison with Alternatives
