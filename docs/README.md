@@ -56,7 +56,7 @@ Once deployed, Mermin runs as a DaemonSet with one pod per node, automatically c
 - **Zero Code Changes**: eBPF captures traffic transparently — no sidecars, no application modifications, no service mesh required.
 - **Standards-Based Export**: Native OTLP output integrates with your existing observability stack (Tempo, Jaeger, Elastic, etc.).
 - **Production-Ready**: Low-overhead kernel-level capture designed for always-on operation.
-- **Comprehensive Protocol Support**: Parses and tracks TCP, UDP, ICMP traffic, with support for common tunneling protocols (VXLAN, Geneve, WireGuard).
+- **Comprehensive Protocol Support**: Parses and tracks TCP, UDP, ICMP traffic, with support for common tunneling protocols (VXLAN, Geneve).
 - **Flexible Filtering**: Configure fine-grained filters to control which network flows are captured and exported.
 
 ## How It Compares
