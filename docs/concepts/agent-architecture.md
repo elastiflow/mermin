@@ -88,7 +88,7 @@ Mermin uses [eBPF](https://ebpf.io/what-is-ebpf/) (extended Berkeley Packet Filt
 - Aggregate packet data into flow statistics within the `FLOW_STATS` eBPF HashMap
 - Notify userspace of new flows via the `FLOW_EVENTS` ring buffer
 - Track listening ports (servers) in the `LISTENING_PORTS` eBPF HashMap for client/server direction inference
-- For encapsulated or tunneled packets, send inner packet headers to userspace via `FLOW_EVENTS` for decoding
+- Decapsulate VXLAN and Geneve packets, so the flow is tracked by its inner addresses and the outer headers are kept as tunnel metadata
 
 <details>
 
@@ -108,7 +108,7 @@ The userspace Mermin agent receives packets from eBPF and aggregates them into n
 - **Bidirectional Flow Spans**: Groups packets by 5-tuple (source IP/port, dest IP/port, protocol)
 - **State Tracking**: Maintains connection state for TCP (SYN, FIN, RST flags)
 - **Timeout Management**: Expires inactive flows based on [configurable timeouts](../configuration/reference/flow-span-producer.md)
-- **Protocol Parsing**: Deep packet inspection for tunneling protocols (VXLAN, Geneve, WireGuard)
+- **Tunnel Metadata**: Exports the outer headers of VXLAN and Geneve flows as `tunnel.*` attributes
 - **Community ID**: Generates standard [Community ID](https://github.com/corelight/community-id-spec) hashes — a deterministic identifier based on the flow's five-tuple that enables correlation across different monitoring points
 
 A [Flow Trace Span](semantic-conventions.md) includes:

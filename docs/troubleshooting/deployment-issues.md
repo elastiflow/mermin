@@ -348,12 +348,12 @@ Missing expected traffic often indicates Mermin is not monitoring the correct ne
 
 Each CNI plugin creates different interface types. Here's what to use:
 
-- **Calico**: `interfaces = ["veth*", "cali*", "tunl*"]`
+- **Calico**: `interfaces = ["veth*", "cali*"]`
 - **Cilium**: `interfaces = ["veth*", "cilium_*", "lxc*"]`
-- **Flannel**: `interfaces = ["veth*", "flannel*"]`
+- **Flannel**: `interfaces = ["veth*"]`
 - **GKE Dataplane V2**: `interfaces = ["gke*", "cilium_*", "lxc*"]`
 
-Different interface types show different traffic - veth interfaces capture pod-to-pod traffic, while tunnel interfaces capture encapsulated traffic.
+Different interface types show different traffic - veth interfaces capture pod-to-pod traffic, while physical interfaces (`eth*`) capture encapsulated traffic, which Mermin decapsulates for VXLAN and Geneve.
 
 **Want to learn more?** Check out these guides:
 

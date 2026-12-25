@@ -207,7 +207,8 @@ The latency attributes are measured from where Mermin captures the packets, not 
 ### Known limits
 
 - **Idle re-creation.** The userspace flow record for a TCP connection ends after `span.tcp_timeout` without packets (default 20 s), or after `span.tcp_fin_timeout` / `span.tcp_rst_timeout` (default 5 s) once a FIN or RST was seen. A long-lived idle connection that resumes starts a new record whose first packet is mid-stream, so its `source.*` is whichever endpoint sent that packet and may be the server. Use `flow.direction` and `flow.community_id` and do not assume `source.*` is the client.
-- **Same-node traffic.** Mermin attaches to interfaces such as the host side of each pod's veth. A flow between two pods on the same node can be seen on both veths, which may be counted twice. This is not verified and is listed as a possible issue.
+- **Same-node traffic.** Mermin attaches to interfaces such as the host side of each pod's veth, in both directions. A flow between two pods on the same node is seen on both veths and is counted twice.
+- **Host-network traffic on tunnel devices.** Tunnel devices are not monitored by default. Traffic from a host-network process that leaves through a tunnel is not counted on the sending node. It is counted on the destination node's pod veth only if it lands in a pod.
 - **Listening ports** are a startup snapshot (see Rule 2).
 
 ---
