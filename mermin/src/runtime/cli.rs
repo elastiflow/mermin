@@ -30,11 +30,10 @@ pub struct Cli {
 
     /// Override the number of worker threads for the async runtime.
     ///
-    /// When unset, Tokio sizes the thread pool via `std::thread::available_parallelism`,
-    /// which on Linux already accounts for cgroup CPU quotas and CPU affinity. In most
-    /// Kubernetes deployments this is the correct behavior and no override is needed.
+    /// When unset, this is `std::thread::available_parallelism` (which on Linux accounts for
+    /// cgroup CPU quotas and CPU affinity), up to 4.
     ///
-    /// Set this only when you need an explicit count, e.g. on bare metal with pinned cores.
+    /// Set this only when you need an explicit count, e.g. for very high flow rates.
     #[arg(long, value_name = "N", env = "MERMIN_WORKER_THREADS")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_threads: Option<usize>,

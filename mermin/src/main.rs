@@ -109,10 +109,14 @@ fn main() {
     }
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.thread_name("mermin-main").enable_all();
-    if let Some(n) = cli.worker_threads {
-        builder.worker_threads(n.max(1));
-    }
+    // Every thread can get its own malloc arena, so one per core wastes memory on big nodes.
+    let worker_threads = cli.worker_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_DEFAULT_WORKER_THREADS))
+    });
+    builder
+        .thread_name("mermin-main")
+        .enable_all()
+        .worker_threads(worker_threads.max(1));
     let rt = builder.build().expect("failed to create mermin runtime");
 
     if let Err(e) = rt.block_on(run(cli)) {
@@ -149,6 +153,9 @@ const EBPF_MAP_SCHEMA_VERSION: u8 = 1;
 const EXPORT_TIMEOUT_SECS: u64 = 10;
 
 const LISTENING_PORTS_CAPACITY: u64 = 1024;
+
+/// Matches the default number of flow workers.
+const MAX_DEFAULT_WORKER_THREADS: usize = 4;
 
 async fn run(cli: Cli) -> Result<()> {
     let reload_handles = init_bootstrap_logger(&cli);

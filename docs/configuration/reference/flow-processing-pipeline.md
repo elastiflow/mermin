@@ -165,8 +165,8 @@ Configures Kubernetes metadata decoration.
 
 ## Monitoring Performance Configuration
 
-For Kubernetes deployments, ensure the Tokio worker thread count matches your pod's CPU
-limit to avoid CFS throttling. See [Worker threads](../overview.md#worker-threads) in the
+For Kubernetes deployments, ensure the Tokio worker thread count doesn't exceed your pod's CPU
+limit to avoid CFS throttling. The default never does. See [Worker threads](../overview.md#worker-threads) in the
 Configuration Overview.
 
 After tuning, monitor these metrics:

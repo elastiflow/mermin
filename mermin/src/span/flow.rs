@@ -246,7 +246,14 @@ pub struct SpanAttributes {
     pub tunnel_id: Option<u32>,
     pub tunnel_ipsec_ah_spi: Option<u32>,
 
-    // Kubernetes & Application Attributes
+    /// Set by the decorator once a span leaves the flow store, so tracked flows don't pay for it.
+    #[serde(flatten)]
+    pub k8s: Option<Box<K8sAttributes>>,
+}
+
+/// Kubernetes and container attributes added at export.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct K8sAttributes {
     pub source_k8s_cluster_name: Option<Arc<str>>,
     pub source_k8s_cluster_uid: Option<Arc<str>>,
     pub source_k8s_node_annotations: Option<HashMap<String, Arc<str>>>,
@@ -398,74 +405,7 @@ impl Default for SpanAttributes {
             tunnel_destination_port: None,
             tunnel_id: None,
             tunnel_ipsec_ah_spi: None,
-            source_k8s_cluster_name: None,
-            source_k8s_cluster_uid: None,
-            source_k8s_node_annotations: None,
-            source_k8s_node_name: None,
-            source_k8s_node_uid: None,
-            source_k8s_namespace_name: None,
-            source_k8s_pod_annotations: None,
-            source_k8s_pod_name: None,
-            source_k8s_pod_uid: None,
-            source_k8s_container_name: None,
-            source_k8s_deployment_annotations: None,
-            source_k8s_deployment_name: None,
-            source_k8s_deployment_uid: None,
-            source_k8s_replicaset_annotations: None,
-            source_k8s_replicaset_name: None,
-            source_k8s_replicaset_uid: None,
-            source_k8s_statefulset_annotations: None,
-            source_k8s_statefulset_name: None,
-            source_k8s_statefulset_uid: None,
-            source_k8s_daemonset_annotations: None,
-            source_k8s_daemonset_name: None,
-            source_k8s_daemonset_uid: None,
-            source_k8s_job_annotations: None,
-            source_k8s_job_name: None,
-            source_k8s_job_uid: None,
-            source_k8s_cronjob_annotations: None,
-            source_k8s_cronjob_name: None,
-            source_k8s_cronjob_uid: None,
-            source_k8s_service_annotations: None,
-            source_k8s_service_name: None,
-            source_k8s_service_uid: None,
-            destination_k8s_cluster_name: None,
-            destination_k8s_cluster_uid: None,
-            destination_k8s_node_annotations: None,
-            destination_k8s_node_name: None,
-            destination_k8s_node_uid: None,
-            destination_k8s_namespace_name: None,
-            destination_k8s_pod_annotations: None,
-            destination_k8s_pod_name: None,
-            destination_k8s_pod_uid: None,
-            destination_k8s_container_name: None,
-            destination_k8s_deployment_annotations: None,
-            destination_k8s_deployment_name: None,
-            destination_k8s_deployment_uid: None,
-            destination_k8s_replicaset_annotations: None,
-            destination_k8s_replicaset_name: None,
-            destination_k8s_replicaset_uid: None,
-            destination_k8s_statefulset_annotations: None,
-            destination_k8s_statefulset_name: None,
-            destination_k8s_statefulset_uid: None,
-            destination_k8s_daemonset_annotations: None,
-            destination_k8s_daemonset_name: None,
-            destination_k8s_daemonset_uid: None,
-            destination_k8s_job_annotations: None,
-            destination_k8s_job_name: None,
-            destination_k8s_job_uid: None,
-            destination_k8s_cronjob_annotations: None,
-            destination_k8s_cronjob_name: None,
-            destination_k8s_cronjob_uid: None,
-            destination_k8s_service_annotations: None,
-            destination_k8s_service_name: None,
-            destination_k8s_service_uid: None,
-            network_policies_ingress: None,
-            network_policies_egress: None,
-            source_container_name: None,
-            source_container_image_name: None,
-            destination_container_name: None,
-            destination_container_image_name: None,
+            k8s: None,
         }
     }
 }
@@ -521,6 +461,8 @@ impl Traceable for FlowSpan {
 
     fn record(&self, mut span: opentelemetry_sdk::trace::Span) -> opentelemetry_sdk::trace::Span {
         let mut kvs = Vec::with_capacity(115);
+        let no_k8s = K8sAttributes::default();
+        let k8s = self.attributes.k8s.as_deref().unwrap_or(&no_k8s);
 
         macro_rules! flatten_annotations {
             ($prefix:literal, $map:expr) => {
@@ -773,39 +715,36 @@ impl Traceable for FlowSpan {
         if let Some(value) = self.attributes.tunnel_ipsec_ah_spi {
             kvs.push(KeyValue::new("tunnel.ipsec.ah.spi", value as i64));
         }
-        if let Some(ref value) = self.attributes.source_k8s_cluster_name {
+        if let Some(ref value) = k8s.source_k8s_cluster_name {
             kvs.push(KeyValue::new("source.k8s.cluster.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_cluster_uid {
+        if let Some(ref value) = k8s.source_k8s_cluster_uid {
             kvs.push(KeyValue::new("source.k8s.cluster.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.node.annotations",
-            self.attributes.source_k8s_node_annotations
+            k8s.source_k8s_node_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_node_name {
+        if let Some(ref value) = k8s.source_k8s_node_name {
             kvs.push(KeyValue::new("source.k8s.node.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_node_uid {
+        if let Some(ref value) = k8s.source_k8s_node_uid {
             kvs.push(KeyValue::new("source.k8s.node.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_namespace_name {
+        if let Some(ref value) = k8s.source_k8s_namespace_name {
             kvs.push(KeyValue::new(
                 "source.k8s.namespace.name",
                 Arc::clone(value),
             ));
         }
-        flatten_annotations!(
-            "source.k8s.pod.annotations",
-            self.attributes.source_k8s_pod_annotations
-        );
-        if let Some(ref value) = self.attributes.source_k8s_pod_name {
+        flatten_annotations!("source.k8s.pod.annotations", k8s.source_k8s_pod_annotations);
+        if let Some(ref value) = k8s.source_k8s_pod_name {
             kvs.push(KeyValue::new("source.k8s.pod.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_pod_uid {
+        if let Some(ref value) = k8s.source_k8s_pod_uid {
             kvs.push(KeyValue::new("source.k8s.pod.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_container_name {
+        if let Some(ref value) = k8s.source_k8s_container_name {
             kvs.push(KeyValue::new(
                 "source.k8s.container.name",
                 Arc::clone(value),
@@ -813,15 +752,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.deployment.annotations",
-            self.attributes.source_k8s_deployment_annotations
+            k8s.source_k8s_deployment_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_deployment_name {
+        if let Some(ref value) = k8s.source_k8s_deployment_name {
             kvs.push(KeyValue::new(
                 "source.k8s.deployment.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_deployment_uid {
+        if let Some(ref value) = k8s.source_k8s_deployment_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.deployment.uid",
                 Arc::clone(value),
@@ -829,15 +768,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.replicaset.annotations",
-            self.attributes.source_k8s_replicaset_annotations
+            k8s.source_k8s_replicaset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_replicaset_name {
+        if let Some(ref value) = k8s.source_k8s_replicaset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.replicaset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_replicaset_uid {
+        if let Some(ref value) = k8s.source_k8s_replicaset_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.replicaset.uid",
                 Arc::clone(value),
@@ -845,15 +784,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.statefulset.annotations",
-            self.attributes.source_k8s_statefulset_annotations
+            k8s.source_k8s_statefulset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_statefulset_name {
+        if let Some(ref value) = k8s.source_k8s_statefulset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.statefulset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_statefulset_uid {
+        if let Some(ref value) = k8s.source_k8s_statefulset_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.statefulset.uid",
                 Arc::clone(value),
@@ -861,54 +800,51 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.daemonset.annotations",
-            self.attributes.source_k8s_daemonset_annotations
+            k8s.source_k8s_daemonset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_daemonset_name {
+        if let Some(ref value) = k8s.source_k8s_daemonset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.daemonset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_daemonset_uid {
+        if let Some(ref value) = k8s.source_k8s_daemonset_uid {
             kvs.push(KeyValue::new("source.k8s.daemonset.uid", Arc::clone(value)));
         }
-        flatten_annotations!(
-            "source.k8s.job.annotations",
-            self.attributes.source_k8s_job_annotations
-        );
-        if let Some(ref value) = self.attributes.source_k8s_job_name {
+        flatten_annotations!("source.k8s.job.annotations", k8s.source_k8s_job_annotations);
+        if let Some(ref value) = k8s.source_k8s_job_name {
             kvs.push(KeyValue::new("source.k8s.job.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_job_uid {
+        if let Some(ref value) = k8s.source_k8s_job_uid {
             kvs.push(KeyValue::new("source.k8s.job.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.cronjob.annotations",
-            self.attributes.source_k8s_cronjob_annotations
+            k8s.source_k8s_cronjob_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_cronjob_name {
+        if let Some(ref value) = k8s.source_k8s_cronjob_name {
             kvs.push(KeyValue::new("source.k8s.cronjob.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_cronjob_uid {
+        if let Some(ref value) = k8s.source_k8s_cronjob_uid {
             kvs.push(KeyValue::new("source.k8s.cronjob.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.service.annotations",
-            self.attributes.source_k8s_service_annotations
+            k8s.source_k8s_service_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_service_name {
+        if let Some(ref value) = k8s.source_k8s_service_name {
             kvs.push(KeyValue::new("source.k8s.service.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_service_uid {
+        if let Some(ref value) = k8s.source_k8s_service_uid {
             kvs.push(KeyValue::new("source.k8s.service.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cluster_name {
+        if let Some(ref value) = k8s.destination_k8s_cluster_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.cluster.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cluster_uid {
+        if let Some(ref value) = k8s.destination_k8s_cluster_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.cluster.uid",
                 Arc::clone(value),
@@ -916,18 +852,18 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.node.annotations",
-            self.attributes.destination_k8s_node_annotations
+            k8s.destination_k8s_node_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_node_name {
+        if let Some(ref value) = k8s.destination_k8s_node_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.node.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_node_uid {
+        if let Some(ref value) = k8s.destination_k8s_node_uid {
             kvs.push(KeyValue::new("destination.k8s.node.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_namespace_name {
+        if let Some(ref value) = k8s.destination_k8s_namespace_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.namespace.name",
                 Arc::clone(value),
@@ -935,15 +871,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.pod.annotations",
-            self.attributes.destination_k8s_pod_annotations
+            k8s.destination_k8s_pod_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_pod_name {
+        if let Some(ref value) = k8s.destination_k8s_pod_name {
             kvs.push(KeyValue::new("destination.k8s.pod.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_pod_uid {
+        if let Some(ref value) = k8s.destination_k8s_pod_uid {
             kvs.push(KeyValue::new("destination.k8s.pod.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_container_name {
+        if let Some(ref value) = k8s.destination_k8s_container_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.container.name",
                 Arc::clone(value),
@@ -951,15 +887,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.deployment.annotations",
-            self.attributes.destination_k8s_deployment_annotations
+            k8s.destination_k8s_deployment_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_deployment_name {
+        if let Some(ref value) = k8s.destination_k8s_deployment_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.deployment.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_deployment_uid {
+        if let Some(ref value) = k8s.destination_k8s_deployment_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.deployment.uid",
                 Arc::clone(value),
@@ -967,15 +903,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.replicaset.annotations",
-            self.attributes.destination_k8s_replicaset_annotations
+            k8s.destination_k8s_replicaset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_replicaset_name {
+        if let Some(ref value) = k8s.destination_k8s_replicaset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.replicaset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_replicaset_uid {
+        if let Some(ref value) = k8s.destination_k8s_replicaset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.replicaset.uid",
                 Arc::clone(value),
@@ -983,15 +919,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.statefulset.annotations",
-            self.attributes.destination_k8s_statefulset_annotations
+            k8s.destination_k8s_statefulset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_statefulset_name {
+        if let Some(ref value) = k8s.destination_k8s_statefulset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.statefulset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_statefulset_uid {
+        if let Some(ref value) = k8s.destination_k8s_statefulset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.statefulset.uid",
                 Arc::clone(value),
@@ -999,15 +935,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.daemonset.annotations",
-            self.attributes.destination_k8s_daemonset_annotations
+            k8s.destination_k8s_daemonset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_daemonset_name {
+        if let Some(ref value) = k8s.destination_k8s_daemonset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.daemonset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_daemonset_uid {
+        if let Some(ref value) = k8s.destination_k8s_daemonset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.daemonset.uid",
                 Arc::clone(value),
@@ -1015,25 +951,25 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.job.annotations",
-            self.attributes.destination_k8s_job_annotations
+            k8s.destination_k8s_job_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_job_name {
+        if let Some(ref value) = k8s.destination_k8s_job_name {
             kvs.push(KeyValue::new("destination.k8s.job.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_job_uid {
+        if let Some(ref value) = k8s.destination_k8s_job_uid {
             kvs.push(KeyValue::new("destination.k8s.job.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "destination.k8s.cronjob.annotations",
-            self.attributes.destination_k8s_cronjob_annotations
+            k8s.destination_k8s_cronjob_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_cronjob_name {
+        if let Some(ref value) = k8s.destination_k8s_cronjob_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.cronjob.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cronjob_uid {
+        if let Some(ref value) = k8s.destination_k8s_cronjob_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.cronjob.uid",
                 Arc::clone(value),
@@ -1041,24 +977,24 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.service.annotations",
-            self.attributes.destination_k8s_service_annotations
+            k8s.destination_k8s_service_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_service_name {
+        if let Some(ref value) = k8s.destination_k8s_service_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.service.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_service_uid {
+        if let Some(ref value) = k8s.destination_k8s_service_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.service.uid",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.network_policies_ingress {
+        if let Some(ref value) = k8s.network_policies_ingress {
             kvs.push(KeyValue::new("network.policies.ingress", value.join(",")));
         }
-        if let Some(ref value) = self.attributes.network_policies_egress {
+        if let Some(ref value) = k8s.network_policies_egress {
             kvs.push(KeyValue::new("network.policies.egress", value.join(",")));
         }
         if let Some(value) = self.attributes.process_pid {
@@ -1067,22 +1003,22 @@ impl Traceable for FlowSpan {
         if let Some(ref value) = self.attributes.process_executable_name {
             kvs.push(KeyValue::new("process.executable.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_container_name {
+        if let Some(ref value) = k8s.source_container_name {
             kvs.push(KeyValue::new("source.container.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_container_image_name {
+        if let Some(ref value) = k8s.source_container_image_name {
             kvs.push(KeyValue::new(
                 "source.container.image.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_container_name {
+        if let Some(ref value) = k8s.destination_container_name {
             kvs.push(KeyValue::new(
                 "destination.container.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_container_image_name {
+        if let Some(ref value) = k8s.destination_container_image_name {
             kvs.push(KeyValue::new(
                 "destination.container.image.name",
                 Arc::clone(value),
@@ -1604,19 +1540,63 @@ mod tests {
     #[test]
     fn test_span_attributes_with_k8s_metadata() {
         let mut attrs = SpanAttributes::default();
-        attrs.source_k8s_pod_name = Some(Arc::from("test-pod"));
-        attrs.source_k8s_namespace_name = Some(Arc::from("test-namespace"));
-        attrs.destination_k8s_service_name = Some(Arc::from("test-service"));
+        let k8s = attrs.k8s.get_or_insert_default();
+        k8s.source_k8s_pod_name = Some(Arc::from("test-pod"));
+        k8s.source_k8s_namespace_name = Some(Arc::from("test-namespace"));
+        k8s.destination_k8s_service_name = Some(Arc::from("test-service"));
 
-        assert_eq!(attrs.source_k8s_pod_name.as_deref(), Some("test-pod"));
+        assert_eq!(k8s.source_k8s_pod_name.as_deref(), Some("test-pod"));
         assert_eq!(
-            attrs.source_k8s_namespace_name.as_deref(),
+            k8s.source_k8s_namespace_name.as_deref(),
             Some("test-namespace")
         );
         assert_eq!(
-            attrs.destination_k8s_service_name.as_deref(),
+            k8s.destination_k8s_service_name.as_deref(),
             Some("test-service")
         );
+    }
+
+    #[test]
+    fn test_tracked_flows_stay_small() {
+        // One of these is held per tracked flow, up to flow_stats_capacity of them.
+        assert!(SpanAttributes::default().k8s.is_none());
+        assert!(size_of::<SpanAttributes>() < 1024);
+    }
+
+    #[test]
+    fn test_record_exports_k8s_attributes() {
+        use opentelemetry::trace::{Tracer, TracerProvider};
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::default();
+        let mut flow_span = FlowSpan {
+            start_time: std::time::UNIX_EPOCH,
+            end_time: std::time::UNIX_EPOCH,
+            span_kind: SpanKind::Internal,
+            attributes: Arc::new(SpanAttributes::default()),
+            flow_key: None,
+            last_recorded_packets: 0,
+            last_recorded_bytes: 0,
+            last_recorded_reverse_packets: 0,
+            last_recorded_reverse_bytes: 0,
+            boot_time_offset: 0,
+            trace_id: None,
+            last_recorded_time: std::time::UNIX_EPOCH,
+            last_activity_time: std::time::UNIX_EPOCH,
+            timeout_duration: Duration::from_secs(0),
+        };
+        let keys = |flow_span: &FlowSpan| -> Vec<String> {
+            let span = flow_span.record(provider.tracer("test").start("flow"));
+            let attributes = span.exported_data().unwrap().attributes;
+            attributes.iter().map(|kv| kv.key.to_string()).collect()
+        };
+        assert!(!keys(&flow_span).iter().any(|k| k.contains("k8s")));
+
+        let k8s = flow_span.attrs_mut().k8s.get_or_insert_default();
+        k8s.source_k8s_pod_name = Some(Arc::from("test-pod"));
+        k8s.network_policies_ingress = Some(vec!["ns/allow".to_string()]);
+        let keys = keys(&flow_span);
+        assert!(keys.contains(&"source.k8s.pod.name".to_string()));
+        assert!(keys.contains(&"network.policies.ingress".to_string()));
     }
 
     #[test]
