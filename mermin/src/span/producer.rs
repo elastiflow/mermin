@@ -106,53 +106,66 @@ pub struct FlowSpanComponents {
 impl FlowSpanComponents {
     /// Triggers a final flush of all active flows from the flow_store.
     pub async fn preserve_active_flows(&self, timeout: Duration) -> Result<usize, usize> {
-        let flow_store = Arc::clone(&self.flow_store);
-        let flow_stats_map = Arc::clone(&self.flow_stats_map);
-        let flow_span_tx = self.flow_span_tx.clone();
+        // Snapshot count of active flows collected across all shards at flush start (`total_flows`)
+        // and how many completed `timeout_and_remove_flow` (`preserved_flows`). Held outside
+        // `flush_future` so that if the timeout drops the future mid-flush, `total - preserved`
+        // still reports the exact number of flows that were not flushed (lost).
+        let mut total_flows = 0usize;
+        let mut preserved_flows = 0usize;
 
         let flush_future = async {
             // Iterate DashMap's internal shards directly. Each shard's read lock is held
             // only for the key-collection phase of that shard, then released before any
-            // async processing. One future is spawned per flow.
-            let mut flush_futures = Vec::new();
-            for shard in flow_store.shards() {
-                let keys: Vec<Arc<str>> = {
-                    let guard = shard.read();
-                    // SAFETY: we hold the read lock, which prevents concurrent writes
-                    // and any reallocation of the underlying RawTable.
-                    unsafe { guard.iter().map(|b| b.as_ref().0.clone()).collect() }
-                };
-                for id in keys {
-                    let flow_store = Arc::clone(&flow_store);
-                    let flow_stats_map = Arc::clone(&flow_stats_map);
-                    let flow_span_tx = flow_span_tx.clone();
-                    flush_futures.push(async move {
-                        let metrics = PollerMetrics::new();
-                        timeout_and_remove_flow(
-                            id,
-                            &flow_store,
-                            &flow_stats_map,
-                            &flow_span_tx,
-                            &metrics,
-                        )
-                        .await;
-                    });
+            // async processing.
+            let mut keys = Vec::new();
+            for shard in self.flow_store.shards() {
+                let guard = shard.read();
+                // SAFETY: we hold the read lock, which prevents concurrent writes
+                // and any reallocation of the underlying RawTable.
+                unsafe {
+                    keys.extend(guard.iter().map(|b| b.as_ref().0.clone()));
                 }
             }
 
-            let total_flows = flush_futures.len();
+            total_flows = keys.len();
             if total_flows == 0 {
-                return Ok::<usize, usize>(0);
+                return Ok(0);
             }
 
-            futures::future::join_all(flush_futures).await;
+            // Flush sequentially: each call serializes on `flow_stats_map` and feeds a single
+            // bounded channel drained concurrently by the decorator. Sequential flushing keeps
+            // memory O(1) and avoids eagerly removing all entries from `flow_store` before
+            // they can be sent.
+            let metrics = PollerMetrics::new();
+            for id in keys {
+                if !timeout_and_remove_flow(
+                    id,
+                    &self.flow_store,
+                    &self.flow_stats_map,
+                    &self.flow_span_tx,
+                    &metrics,
+                )
+                .await
+                {
+                    return Err(());
+                }
+                preserved_flows += 1;
+            }
 
             Ok(total_flows)
         };
 
         match tokio::time::timeout(timeout, flush_future).await {
             Ok(Ok(preserved_count)) => Ok(preserved_count),
-            Err(_) | Ok(Err(_)) => Err(self.flow_store.len()),
+            Err(_) | Ok(Err(())) => {
+                let lost = if total_flows == 0 {
+                    // Timed out before key collection finished.
+                    self.flow_store.len()
+                } else {
+                    total_flows.saturating_sub(preserved_flows)
+                };
+                Err(lost)
+            }
         }
     }
 }
@@ -1299,6 +1312,7 @@ impl FlowPoller {
     /// The main run loop for the poller task.
     async fn run(mut self) {
         let mut interval = tokio::time::interval(self.poll_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         debug!(
             event.name = "flow_poller.started",
@@ -1322,14 +1336,17 @@ impl FlowPoller {
                     };
 
                     for community_id in flows_to_flush {
-                        timeout_and_remove_flow(
+                        if !timeout_and_remove_flow(
                             community_id,
                             &self.flow_store,
                             &self.flow_stats_map,
                             &self.flow_span_tx,
                             &self.metrics,
                         )
-                        .await;
+                        .await
+                        {
+                            break;
+                        }
                     }
 
                     break;
@@ -1410,14 +1427,24 @@ impl FlowPoller {
 
                 let timeout_start = std::time::Instant::now();
                 for community_id in &flows_to_remove {
-                    timeout_and_remove_flow(
+                    if !timeout_and_remove_flow(
                         community_id.clone(),
                         &self.flow_store,
                         &self.flow_stats_map,
                         &self.flow_span_tx,
                         &self.metrics,
                     )
-                    .await;
+                    .await
+                    {
+                        // Export channel closed, stop poller
+                        warn!(
+                            event.name = "flow_poller.stopped",
+                            poller.id = self.id,
+                            reason = "export_channel_closed",
+                            "flow poller stopping due to closed export channel"
+                        );
+                        return;
+                    }
                 }
                 let timeout_duration_elapsed = timeout_start.elapsed();
 
@@ -1886,10 +1913,7 @@ async fn send_span(
     context: &str,
     metrics: &PollerMetrics,
 ) -> bool {
-    if flow_span_tx.capacity() == 0 {
-        metrics.channel_producer_backpressure.inc();
-    }
-    if flow_span_tx.send(flow_span).await.is_err() {
+    let record_closed = || {
         metrics.channel_producer_err.inc();
         error!(
             event.name = "span.export_failed",
@@ -1898,6 +1922,25 @@ async fn send_span(
             export.context = context,
             "export channel closed"
         );
+    };
+
+    let flow_span = match flow_span_tx.try_send(flow_span) {
+        Ok(()) => {
+            metrics.channel_producer_ok.inc();
+            return true;
+        }
+        Err(mpsc::error::TrySendError::Full(span)) => {
+            metrics.channel_producer_backpressure.inc();
+            span
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            record_closed();
+            return false;
+        }
+    };
+
+    if flow_span_tx.send(flow_span).await.is_err() {
+        record_closed();
         return false;
     }
     metrics.channel_producer_ok.inc();
@@ -1905,39 +1948,53 @@ async fn send_span(
 }
 
 /// Timeout and remove a flow, recording it one final time if it has packets.
+///
+/// Returns `false` if the export channel is closed, `true` otherwise.
 pub async fn timeout_and_remove_flow(
     community_id: Arc<str>,
     flow_store: &FlowStore,
     flow_stats_map: &Arc<Mutex<EbpfHashMap<aya::maps::MapData, FlowKey, FlowStats>>>,
     flow_span_tx: &mpsc::Sender<FlowSpan>,
     metrics: &PollerMetrics,
-) {
-    let (ebpf_key, boot_time_offset) = if let Some(entry) = flow_store.get(community_id.as_ref()) {
-        (entry.flow_span.flow_key, entry.flow_span.boot_time_offset)
-    } else {
-        return;
-    };
-
+) -> bool {
     let entry = match flow_store.remove(community_id.as_ref()) {
         Some((_, entry)) => entry,
-        None => return,
+        None => return true,
     };
 
     let mut flow_span = entry.flow_span;
+    let ebpf_key = flow_span.flow_key;
+    let boot_time_offset = flow_span.boot_time_offset;
 
-    // Pre-capture interface name before the eBPF lock scope: flow_span may be
-    // moved out inside that block, but the name is needed for the
-    // unconditional metrics emitted after the block.
-    let iface_name_owned: Arc<str> = flow_span
+    // Emit removal metrics immediately before any `.await` so active-flow gauges
+    // stay accurate even if this future is cancelled (e.g., on preserve_active_flows timeout).
+    let iface_name = flow_span
         .attributes
         .network_interface_name
-        .clone()
-        .unwrap_or_else(|| Arc::from("unknown"));
+        .as_deref()
+        .unwrap_or("unknown");
+    metrics::registry::PROCESSING_TOTAL
+        .with_label_values(&[FlowSpanProducerStatus::Idled.as_str()])
+        .inc();
+    if metrics::registry::debug_enabled() {
+        metrics::registry::FLOW_PRODUCER_FLOW_SPANS_BY_INTERFACE_TOTAL
+            .with_label_values(&[iface_name, FlowSpanProducerStatus::Idled.as_str()])
+            .inc();
+    }
+    metrics::registry::FLOW_SPANS_ACTIVE_TOTAL.dec();
+    if metrics::registry::debug_enabled() {
+        metrics::registry::FLOWS_ACTIVE_BY_INTERFACE_TOTAL
+            .with_label_values(&[iface_name])
+            .dec();
+    }
 
-    // Single lock hold: read final stats and remove the eBPF entry. The span is sent after the
-    // lock is released, since the send can wait.
-    let mut final_span = None;
-    if let Some(key) = ebpf_key {
+    let Some(key) = ebpf_key else {
+        return true;
+    };
+
+    // Single lock hold: read final stats and remove the eBPF entry.
+    // Delta computation, span finalization, and channel send happen after releasing the mutex.
+    let final_stats = {
         let lock_start = std::time::Instant::now();
         let mut map = flow_stats_map.lock().await;
         let lock_duration = lock_start.elapsed();
@@ -1951,56 +2008,13 @@ pub async fn timeout_and_remove_flow(
             );
         }
 
-        if let Ok(stats) = map.get(&key, 0) {
-            metrics.ebpf_fs_read_ok.inc();
-            let end_time_nanos = stats.last_seen_ns + boot_time_offset;
-            flow_span.end_time = UNIX_EPOCH + Duration::from_nanos(end_time_nanos);
-
-            // Refresh counters and compute final deltas from the eBPF map so
-            // that flows timing out before any record_flow ran still export
-            // accurate packet/byte counts.
-            let delta_packets = stats
-                .packets
-                .saturating_sub(flow_span.last_recorded_packets);
-            let delta_bytes = stats.bytes.saturating_sub(flow_span.last_recorded_bytes);
-            let delta_reverse_packets = stats
-                .reverse_packets
-                .saturating_sub(flow_span.last_recorded_reverse_packets);
-            let delta_reverse_bytes = stats
-                .reverse_bytes
-                .saturating_sub(flow_span.last_recorded_reverse_bytes);
-
-            if delta_packets > 0 || delta_reverse_packets > 0 {
-                let attrs = flow_span.attrs_mut();
-                attrs.flow_packets_delta = delta_packets as i64;
-                attrs.flow_bytes_delta = delta_bytes as i64;
-                attrs.flow_reverse_packets_delta = delta_reverse_packets as i64;
-                attrs.flow_reverse_bytes_delta = delta_reverse_bytes as i64;
-                attrs.flow_packets_total = stats.packets as i64;
-                attrs.flow_bytes_total = stats.bytes as i64;
-                attrs.flow_reverse_packets_total = stats.reverse_packets as i64;
-                attrs.flow_reverse_bytes_total = stats.reverse_bytes as i64;
+        let stats = match map.get(&key, 0) {
+            Ok(stats) => {
+                metrics.ebpf_fs_read_ok.inc();
+                Some(stats)
             }
-        }
-
-        let has_new_packets = flow_span.attributes.flow_packets_delta > 0
-            || flow_span.attributes.flow_reverse_packets_delta > 0;
-
-        if has_new_packets {
-            // flow_span is owned (moved out of the DashMap), so the Arc refcount is 1.
-            // attrs_mut() is allocation-free, and we send the span directly with no clone.
-            let tcp_flags = flow_span.attributes.flow_tcp_flags_bits;
-            flow_span.attrs_mut().flow_end_reason = Some(determine_flow_end_reason(
-                tcp_flags,
-                FlowEndReason::IdleTimeout,
-            ));
-
-            if flow_span.end_time < flow_span.start_time {
-                std::mem::swap(&mut flow_span.start_time, &mut flow_span.end_time);
-            }
-
-            final_span = Some(flow_span);
-        }
+            Err(_) => None,
+        };
 
         match map.remove(&key) {
             Ok(_) => {
@@ -2030,28 +2044,77 @@ pub async fn timeout_and_remove_flow(
             }
         }
 
-        drop(map);
+        stats
+    };
+
+    let Some(stats) = final_stats else {
+        return true;
+    };
+
+    if !finalize_timeout_span(&mut flow_span, &stats, boot_time_offset) {
+        return true;
     }
 
-    if let Some(span) = final_span {
-        send_span(flow_span_tx, span, &community_id, "idle_timeout", metrics).await;
+    send_span(
+        flow_span_tx,
+        flow_span,
+        &community_id,
+        "idle_timeout",
+        metrics,
+    )
+    .await
+}
+
+/// Applies final eBPF counters to a timed-out `flow_span` and prepares it for export.
+///
+/// Returns `true` if there are unrecorded packets to emit, or `false` if all packets
+/// were already exported by a prior `record_flow` call (preventing stale `flow_packets_delta`
+/// values left on the stored span from triggering a duplicate emission).
+fn finalize_timeout_span(
+    flow_span: &mut FlowSpan,
+    stats: &FlowStats,
+    boot_time_offset: u64,
+) -> bool {
+    let delta_packets = stats
+        .packets
+        .saturating_sub(flow_span.last_recorded_packets);
+    let delta_bytes = stats.bytes.saturating_sub(flow_span.last_recorded_bytes);
+    let delta_reverse_packets = stats
+        .reverse_packets
+        .saturating_sub(flow_span.last_recorded_reverse_packets);
+    let delta_reverse_bytes = stats
+        .reverse_bytes
+        .saturating_sub(flow_span.last_recorded_reverse_bytes);
+
+    if delta_packets == 0 && delta_reverse_packets == 0 {
+        return false;
     }
 
-    let iface_name: &str = &iface_name_owned;
-    metrics::registry::PROCESSING_TOTAL
-        .with_label_values(&[FlowSpanProducerStatus::Idled.as_str()])
-        .inc();
-    if metrics::registry::debug_enabled() {
-        metrics::registry::FLOW_PRODUCER_FLOW_SPANS_BY_INTERFACE_TOTAL
-            .with_label_values(&[iface_name, FlowSpanProducerStatus::Idled.as_str()])
-            .inc();
+    let end_time_nanos = stats.last_seen_ns + boot_time_offset;
+    flow_span.end_time = UNIX_EPOCH + Duration::from_nanos(end_time_nanos);
+
+    // flow_span is owned (moved out of the DashMap), so the Arc refcount is 1.
+    // attrs_mut() is allocation-free.
+    let tcp_flags = flow_span.attributes.flow_tcp_flags_bits;
+    let attrs = flow_span.attrs_mut();
+    attrs.flow_packets_delta = delta_packets as i64;
+    attrs.flow_bytes_delta = delta_bytes as i64;
+    attrs.flow_reverse_packets_delta = delta_reverse_packets as i64;
+    attrs.flow_reverse_bytes_delta = delta_reverse_bytes as i64;
+    attrs.flow_packets_total = stats.packets as i64;
+    attrs.flow_bytes_total = stats.bytes as i64;
+    attrs.flow_reverse_packets_total = stats.reverse_packets as i64;
+    attrs.flow_reverse_bytes_total = stats.reverse_bytes as i64;
+    attrs.flow_end_reason = Some(determine_flow_end_reason(
+        tcp_flags,
+        FlowEndReason::IdleTimeout,
+    ));
+
+    if flow_span.end_time < flow_span.start_time {
+        std::mem::swap(&mut flow_span.start_time, &mut flow_span.end_time);
     }
-    metrics::registry::FLOW_SPANS_ACTIVE_TOTAL.dec();
-    if metrics::registry::debug_enabled() {
-        metrics::registry::FLOWS_ACTIVE_BY_INTERFACE_TOTAL
-            .with_label_values(&[iface_name])
-            .dec();
-    }
+
+    true
 }
 
 /// Periodic orphan scanner task - safety net for cleaning up stale eBPF entries.
@@ -2639,22 +2702,135 @@ mod tests {
         );
     }
 
+    impl PollerMetrics {
+        /// Creates a `PollerMetrics` backed by unshared local counters so parallel
+        /// unit tests can assert exact counter increments without global registry noise.
+        fn new_isolated() -> Self {
+            let counter = |name: &str| IntCounter::new(name, "test counter").unwrap();
+            Self {
+                ebpf_fs_read_ok: counter("test_read_ok"),
+                ebpf_fs_read_not_found: counter("test_read_not_found"),
+                ebpf_fs_read_err: counter("test_read_err"),
+                ebpf_fs_write_ok: counter("test_write_ok"),
+                ebpf_fs_write_err: counter("test_write_err"),
+                ebpf_fs_delete_ok: counter("test_delete_ok"),
+                ebpf_fs_delete_not_found: counter("test_delete_not_found"),
+                ebpf_fs_delete_err: counter("test_delete_err"),
+                channel_producer_ok: counter("test_producer_ok"),
+                channel_producer_backpressure: counter("test_producer_backpressure"),
+                channel_producer_err: counter("test_producer_err"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_span_succeeds_without_backpressure() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let metrics = PollerMetrics::new_isolated();
+
+        let span = create_test_flow_span(FlowKey::default());
+        assert!(send_span(&tx, span, "id", "active_record", &metrics).await);
+        assert!(rx.recv().await.is_some());
+        assert_eq!(metrics.channel_producer_ok.get(), 1);
+        assert_eq!(metrics.channel_producer_backpressure.get(), 0);
+        assert_eq!(metrics.channel_producer_err.get(), 0);
+    }
+
     #[tokio::test]
     async fn send_span_waits_for_a_full_channel() {
         let (tx, mut rx) = mpsc::channel(1);
+        let metrics = Arc::new(PollerMetrics::new_isolated());
+
+        // Pre-fill the single slot so the next send deterministically hits Full.
+        assert!(
+            send_span(
+                &tx,
+                create_test_flow_span(FlowKey::default()),
+                "id",
+                "idle_timeout",
+                &metrics,
+            )
+            .await
+        );
+        assert_eq!(metrics.channel_producer_ok.get(), 1);
+        assert_eq!(metrics.channel_producer_backpressure.get(), 0);
+
+        let metrics_clone = Arc::clone(&metrics);
         let sender = tokio::spawn(async move {
-            let metrics = PollerMetrics::new();
-            for _ in 0..10 {
+            for _ in 0..9 {
                 let span = create_test_flow_span(FlowKey::default());
-                assert!(send_span(&tx, span, "id", "idle_timeout", &metrics).await);
+                assert!(send_span(&tx, span, "id", "idle_timeout", &metrics_clone).await);
             }
         });
+
+        // Wait until the spawned sender observes Full and parks before draining.
+        while metrics.channel_producer_backpressure.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
         let mut received = 0;
         while rx.recv().await.is_some() {
             received += 1;
         }
         sender.await.unwrap();
         assert_eq!(received, 10);
+        assert_eq!(metrics.channel_producer_ok.get(), 10);
+        assert!(metrics.channel_producer_backpressure.get() >= 1);
+        assert_eq!(metrics.channel_producer_err.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn send_span_returns_false_on_closed_channel() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let metrics = PollerMetrics::new_isolated();
+
+        let span = create_test_flow_span(FlowKey::default());
+        assert!(!send_span(&tx, span, "id", "active_record", &metrics).await);
+        assert_eq!(metrics.channel_producer_ok.get(), 0);
+        assert_eq!(metrics.channel_producer_backpressure.get(), 0);
+        assert_eq!(metrics.channel_producer_err.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn send_span_returns_false_when_closed_while_waiting() {
+        let (tx, rx) = mpsc::channel(1);
+        let metrics = Arc::new(PollerMetrics::new_isolated());
+
+        // Fill the single slot without backpressure.
+        assert!(
+            send_span(
+                &tx,
+                create_test_flow_span(FlowKey::default()),
+                "id",
+                "idle_timeout",
+                &metrics,
+            )
+            .await
+        );
+
+        // Second send hits Full, increments backpressure, and parks on send().await.
+        let metrics_clone = Arc::clone(&metrics);
+        let sender = tokio::spawn(async move {
+            send_span(
+                &tx,
+                create_test_flow_span(FlowKey::default()),
+                "id",
+                "idle_timeout",
+                &metrics_clone,
+            )
+            .await
+        });
+
+        while metrics.channel_producer_backpressure.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(rx);
+
+        assert!(!sender.await.unwrap());
+        assert_eq!(metrics.channel_producer_ok.get(), 1);
+        assert_eq!(metrics.channel_producer_backpressure.get(), 1);
+        assert_eq!(metrics.channel_producer_err.get(), 1);
     }
 
     #[test]
@@ -2818,9 +2994,89 @@ mod tests {
     // timeout_and_remove_flow refactor: merged two lock holds into one
     // -------------------------------------------------------------------------
 
-    // The has_new_packets gate and end_time computation now happen inside the
-    // single lock hold. These tests verify those invariants directly, since the
-    // function itself requires a live eBPF map and cannot be unit-tested end-to-end.
+    // map.get and map.remove share a single lock hold, while delta computation,
+    // end_time calculation, and the has_new_packets gate happen after releasing
+    // the lock. These tests verify those invariants directly, since the function
+    // itself requires a live eBPF map and cannot be unit-tested end-to-end.
+
+    #[test]
+    fn finalize_timeout_span_skips_stale_delta_after_record_flow() {
+        let mut flow_span = create_test_flow_span(FlowKey::default());
+        // Simulate a prior record_flow that exported 10 packets and left
+        // flow_packets_delta = 10 on the stored span.
+        flow_span.attrs_mut().flow_packets_delta = 10;
+        flow_span.attrs_mut().flow_bytes_delta = 1000;
+        flow_span.last_recorded_packets = 10;
+        flow_span.last_recorded_bytes = 1000;
+
+        let mut stats = create_test_stats(IpProto::Udp);
+        stats.packets = 10;
+        stats.bytes = 1000;
+        stats.reverse_packets = 0;
+        stats.reverse_bytes = 0;
+
+        assert!(
+            !finalize_timeout_span(&mut flow_span, &stats, 0),
+            "no new packets since last record_flow must not re-emit stale delta"
+        );
+    }
+
+    #[test]
+    fn finalize_timeout_span_emits_only_unrecorded_delta() {
+        let mut flow_span = create_test_flow_span(FlowKey::default());
+        flow_span.attrs_mut().flow_packets_delta = 10;
+        flow_span.last_recorded_packets = 10;
+        flow_span.last_recorded_bytes = 1000;
+        flow_span.last_recorded_reverse_packets = 2;
+        flow_span.last_recorded_reverse_bytes = 200;
+
+        let mut stats = create_test_stats(IpProto::Udp);
+        stats.packets = 15;
+        stats.bytes = 1500;
+        stats.reverse_packets = 5;
+        stats.reverse_bytes = 500;
+        stats.last_seen_ns = 5_000_000_000;
+
+        assert!(finalize_timeout_span(
+            &mut flow_span,
+            &stats,
+            1_000_000_000_000
+        ));
+        assert_eq!(flow_span.attributes.flow_packets_delta, 5);
+        assert_eq!(flow_span.attributes.flow_bytes_delta, 500);
+        assert_eq!(flow_span.attributes.flow_reverse_packets_delta, 3);
+        assert_eq!(flow_span.attributes.flow_reverse_bytes_delta, 300);
+        assert_eq!(flow_span.attributes.flow_packets_total, 15);
+        assert_eq!(flow_span.attributes.flow_bytes_total, 1500);
+        assert_eq!(flow_span.attributes.flow_reverse_packets_total, 5);
+        assert_eq!(flow_span.attributes.flow_reverse_bytes_total, 500);
+        assert_eq!(
+            flow_span.attributes.flow_end_reason,
+            Some(FlowEndReason::IdleTimeout)
+        );
+    }
+
+    #[test]
+    fn finalize_timeout_span_emits_reverse_only_delta() {
+        let mut flow_span = create_test_flow_span(FlowKey::default());
+        flow_span.attrs_mut().flow_packets_delta = 10;
+        flow_span.last_recorded_packets = 10;
+        flow_span.last_recorded_bytes = 1000;
+        flow_span.last_recorded_reverse_packets = 2;
+        flow_span.last_recorded_reverse_bytes = 200;
+
+        let mut stats = create_test_stats(IpProto::Udp);
+        stats.packets = 10;
+        stats.bytes = 1000;
+        stats.reverse_packets = 4;
+        stats.reverse_bytes = 400;
+
+        assert!(finalize_timeout_span(&mut flow_span, &stats, 0));
+        assert_eq!(flow_span.attributes.flow_packets_delta, 0);
+        assert_eq!(flow_span.attributes.flow_bytes_delta, 0);
+        assert_eq!(flow_span.attributes.flow_reverse_packets_delta, 2);
+        assert_eq!(flow_span.attributes.flow_reverse_bytes_delta, 200);
+    }
 
     #[test]
     fn timeout_flow_has_new_packets_gates_span_emission() {
