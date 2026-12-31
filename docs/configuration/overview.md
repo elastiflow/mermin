@@ -34,18 +34,22 @@ Options like `shutdown_timeout` and everything under `pipeline`, `export`, etc. 
 
 ### Worker threads
 
-By default Mermin uses one worker thread per available CPU core, up to 4. In Kubernetes this
-respects the pod's CPU limit, so the thread pool stays within the container's budget and avoids
-throttling. The cap keeps memory usage from growing with the size of the node.
+By default Mermin automatically detects how many CPU cores are available to the process.
+In Kubernetes this respects the pod's CPU limit, so the thread pool stays within the
+container's budget and avoids throttling. On bare metal it uses the number of logical CPUs.
+No configuration is needed for this to work correctly.
 
-Use `--worker-threads` (or `MERMIN_WORKER_THREADS`) to set the count explicitly, for example
-to use more than 4 cores at very high flow rates:
+Use `--worker-threads` (or `MERMIN_WORKER_THREADS`) only when you need to fix the count
+explicitly, for example when cores are pinned or you want to limit concurrency:
 
 ```bash
 # Fixed count — bypasses auto-detection
-mermin --worker-threads 8
-MERMIN_WORKER_THREADS=8 mermin
+mermin --worker-threads 4
+MERMIN_WORKER_THREADS=4 mermin
 ```
+
+Leave the flag unset in Kubernetes; the runtime will automatically stay within the pod's
+CPU limit.
 
 Example: with `log_level = "info"` in the file, `export MERMIN_LOG_LEVEL=debug` or `mermin --log-level=debug --config=config.hcl` yields `log_level` = `debug`.
 
