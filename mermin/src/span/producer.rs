@@ -1865,33 +1865,42 @@ async fn record_flow(
         std::mem::swap(&mut recorded_span.start_time, &mut recorded_span.end_time);
     }
 
-    match flow_span_tx.try_send(recorded_span) {
-        Ok(_) => {
-            metrics.channel_producer_ok.inc();
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            metrics.channel_producer_backpressure.inc();
-            debug!(
-                event.name = "span.dropped",
-                flow.community_id = %community_id,
-                reason = "export_channel_full",
-                export.context = "active_record",
-                "dropped flow span - export channel at capacity"
-            );
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            metrics.channel_producer_err.inc();
-            error!(
-                event.name = "span.export_failed",
-                flow.community_id = %community_id,
-                reason = "channel_closed",
-                export.context = "active_record",
-                "export channel closed, stopping poller"
-            );
-            return false;
-        }
-    }
+    send_span(
+        flow_span_tx,
+        recorded_span,
+        community_id,
+        "active_record",
+        metrics,
+    )
+    .await
+}
 
+/// Sends a span to the decorator, waiting while the channel is full. Pollers emit a whole shard at
+/// once, so a full channel is normal and the spans must not be dropped. Callers must not hold a lock.
+///
+/// Returns `false` once the channel is closed.
+async fn send_span(
+    flow_span_tx: &mpsc::Sender<FlowSpan>,
+    flow_span: FlowSpan,
+    community_id: &str,
+    context: &str,
+    metrics: &PollerMetrics,
+) -> bool {
+    if flow_span_tx.capacity() == 0 {
+        metrics.channel_producer_backpressure.inc();
+    }
+    if flow_span_tx.send(flow_span).await.is_err() {
+        metrics.channel_producer_err.inc();
+        error!(
+            event.name = "span.export_failed",
+            flow.community_id = %community_id,
+            reason = "channel_closed",
+            export.context = context,
+            "export channel closed"
+        );
+        return false;
+    }
+    metrics.channel_producer_ok.inc();
     true
 }
 
@@ -1917,7 +1926,7 @@ pub async fn timeout_and_remove_flow(
     let mut flow_span = entry.flow_span;
 
     // Pre-capture interface name before the eBPF lock scope: flow_span may be
-    // consumed by try_send inside that block, but the name is needed for the
+    // moved out inside that block, but the name is needed for the
     // unconditional metrics emitted after the block.
     let iface_name_owned: Arc<str> = flow_span
         .attributes
@@ -1925,8 +1934,9 @@ pub async fn timeout_and_remove_flow(
         .clone()
         .unwrap_or_else(|| Arc::from("unknown"));
 
-    // Single lock hold: read final stats, emit the span, and remove the eBPF entry.
-    // try_send is non-blocking so it is safe to call while holding the mutex.
+    // Single lock hold: read final stats and remove the eBPF entry. The span is sent after the
+    // lock is released, since the send can wait.
+    let mut final_span = None;
     if let Some(key) = ebpf_key {
         let lock_start = std::time::Instant::now();
         let mut map = flow_stats_map.lock().await;
@@ -1989,31 +1999,7 @@ pub async fn timeout_and_remove_flow(
                 std::mem::swap(&mut flow_span.start_time, &mut flow_span.end_time);
             }
 
-            match flow_span_tx.try_send(flow_span) {
-                Ok(_) => {
-                    metrics.channel_producer_ok.inc();
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    metrics.channel_producer_backpressure.inc();
-                    debug!(
-                        event.name = "span.dropped",
-                        flow.community_id = %community_id,
-                        reason = "export_channel_full",
-                        export.context = "idle_timeout",
-                        "dropped flow span - export channel at capacity"
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    metrics.channel_producer_err.inc();
-                    error!(
-                        event.name = "span.export_failed",
-                        flow.community_id = %community_id,
-                        reason = "channel_closed",
-                        export.context = "idle_timeout",
-                        "export channel closed"
-                    );
-                }
-            }
+            final_span = Some(flow_span);
         }
 
         match map.remove(&key) {
@@ -2045,6 +2031,10 @@ pub async fn timeout_and_remove_flow(
         }
 
         drop(map);
+    }
+
+    if let Some(span) = final_span {
+        send_span(flow_span_tx, span, &community_id, "idle_timeout", metrics).await;
     }
 
     let iface_name: &str = &iface_name_owned;
@@ -2647,6 +2637,24 @@ mod tests {
             result_span.unwrap().attributes.flow_end_reason,
             Some(FlowEndReason::IdleTimeout)
         );
+    }
+
+    #[tokio::test]
+    async fn send_span_waits_for_a_full_channel() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let sender = tokio::spawn(async move {
+            let metrics = PollerMetrics::new();
+            for _ in 0..10 {
+                let span = create_test_flow_span(FlowKey::default());
+                assert!(send_span(&tx, span, "id", "idle_timeout", &metrics).await);
+            }
+        });
+        let mut received = 0;
+        while rx.recv().await.is_some() {
+            received += 1;
+        }
+        sender.await.unwrap();
+        assert_eq!(received, 10);
     }
 
     #[test]
