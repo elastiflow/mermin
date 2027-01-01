@@ -177,6 +177,7 @@ impl ProviderBuilder {
                 uri,
                 tls_config.as_ref(),
                 headers.as_ref(),
+                options.timeout,
                 options.max_export_timeout,
             )?,
             ExporterProtocol::HttpBinary => Self::build_http_exporter(
@@ -184,6 +185,7 @@ impl ProviderBuilder {
                 tls_config.as_ref(),
                 headers.as_ref(),
                 options.timeout,
+                options.max_export_timeout,
             )?,
         };
 
@@ -327,10 +329,11 @@ impl ProviderBuilder {
         uri: Uri,
         tls_config: Option<&ClientConfig>,
         headers: Option<&HashMap<String, String>>,
+        timeout: std::time::Duration,
         max_export_timeout: std::time::Duration,
     ) -> Result<opentelemetry_otlp::SpanExporter, OtlpError> {
         let channel = match tls_config {
-            None => Channel::builder(uri).connect_lazy(),
+            None => Channel::builder(uri).timeout(timeout).connect_lazy(),
             Some(tls_config) => {
                 let mut http = HttpConnector::new();
                 http.enforce_http(false);
@@ -341,7 +344,9 @@ impl ProviderBuilder {
                     .enable_http2()
                     .wrap_connector(http);
 
-                Channel::builder(uri).connect_with_connector_lazy(connector)
+                Channel::builder(uri)
+                    .timeout(timeout)
+                    .connect_with_connector_lazy(connector)
             }
         };
 
@@ -367,10 +372,12 @@ impl ProviderBuilder {
         tls_config: Option<&ClientConfig>,
         headers: Option<&HashMap<String, String>>,
         timeout: std::time::Duration,
+        max_export_timeout: std::time::Duration,
     ) -> Result<opentelemetry_otlp::SpanExporter, OtlpError> {
         let http_client = match tls_config {
-            None => reqwest::Client::builder().build(),
+            None => reqwest::Client::builder().timeout(timeout).build(),
             Some(tls_config) => reqwest::Client::builder()
+                .timeout(timeout)
                 .tls_backend_preconfigured(tls_config.clone())
                 .build(),
         }
@@ -382,7 +389,7 @@ impl ProviderBuilder {
             .with_http()
             .with_endpoint(endpoint)
             .with_protocol(Protocol::HttpBinary)
-            .with_timeout(timeout)
+            .with_timeout(max_export_timeout)
             .with_retry_policy(Self::retry_policy())
             .with_http_client(http_client);
 
@@ -734,6 +741,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    use axum::{Router, body::Bytes, http::StatusCode, routing::post};
     use opentelemetry::trace::{Span, Tracer, TracerProvider};
     use opentelemetry_proto::tonic::collector::trace::v1::{
         ExportTraceServiceRequest, ExportTraceServiceResponse,
@@ -788,11 +796,10 @@ mod tests {
         options: OtlpExportOptions,
         count: usize,
     ) -> opentelemetry_sdk::error::OTelSdkResult {
-        init_registry(
+        let _ = init_registry(
             true,
             HistogramBucketConfig::from(&MetricsOptions::default()),
-        )
-        .unwrap();
+        );
         let provider = ProviderBuilder::new(Resource::builder_empty().build())
             .with_otlp_exporter(options)
             .await
@@ -802,7 +809,14 @@ mod tests {
         for _ in 0..count {
             tracer.start("flow").end();
         }
-        provider.force_flush()
+        drop(tracer);
+        tokio::task::spawn_blocking(move || {
+            let result = provider.force_flush();
+            let _ = provider.shutdown();
+            result
+        })
+        .await
+        .unwrap()
     }
 
     fn otlp_error_spans() -> u64 {
@@ -865,13 +879,16 @@ qrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/abcdefghijklmnopq
 rstuvwxyz
 -----END PRIVATE KEY-----";
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn test_grpc_export_retries_until_collector_returns() {
         let collector = FakeCollector::default();
         collector.failures_left.store(5, Ordering::SeqCst);
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut options = default_opts();
         options.endpoint = format!("http://{}", incoming.local_addr().unwrap());
+        // Set per-request timeout shorter than total backoff (~3.2s) to verify retries
+        // are bounded by max_export_timeout, not timeout.
+        options.timeout = std::time::Duration::from_secs(1);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(collector.clone()))
@@ -884,7 +901,52 @@ rstuvwxyz
         assert!(result.is_ok());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
+    async fn test_http_export_retries_until_collector_returns() {
+        let failures_left = Arc::new(AtomicUsize::new(5));
+        let received_requests = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::clone(&failures_left);
+        let received = Arc::clone(&received_requests);
+
+        let app = Router::new().route(
+            "/v1/traces",
+            post(move |body: Bytes| {
+                let failures = Arc::clone(&failures);
+                let received = Arc::clone(&received);
+                async move {
+                    if failures
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    assert!(!body.is_empty());
+                    received.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut options = default_opts();
+        options.protocol = ExporterProtocol::HttpBinary;
+        options.endpoint = format!("http://{addr}/v1/traces");
+        // Set per-request timeout shorter than total backoff (~3.2s) to verify retries
+        // are bounded by max_export_timeout, not timeout.
+        options.timeout = std::time::Duration::from_secs(1);
+
+        let result = export_spans(options, 10).await;
+
+        assert_eq!(received_requests.load(Ordering::SeqCst), 1);
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
     async fn test_export_cut_off_by_max_export_timeout_counts_as_error() {
         // The kernel completes the handshake, but nothing ever answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
