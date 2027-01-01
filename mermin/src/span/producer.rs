@@ -12,7 +12,7 @@ use fxhash::FxBuildHasher;
 use mermin_common::{
     FlowEvent, FlowKey, FlowStats, ListeningPortKey, MapUnit,
     eth::EtherType,
-    ip::{IpDscp, IpEcn, IpProto},
+    ip::IpProto,
     tcp::{TCP_FLAG_FIN, TCP_FLAG_RST},
 };
 use opentelemetry::trace::SpanKind;
@@ -973,41 +973,17 @@ impl FlowWorker {
                 network_interface_mac: Some(Arc::from(MacAddr::from(stats.src_mac).to_string())),
 
                 flow_ip_dscp_id: is_ip_flow.then_some(stats.ip_dscp),
-                flow_ip_dscp_name: is_ip_flow.then_some(
-                    IpDscp::try_from_u8(stats.ip_dscp)
-                        .unwrap_or_default()
-                        .as_str(),
-                ),
                 flow_ip_ecn_id: is_ip_flow.then_some(stats.ip_ecn),
-                flow_ip_ecn_name: is_ip_flow.then_some(
-                    IpEcn::try_from_u8(stats.ip_ecn)
-                        .unwrap_or_default()
-                        .as_str(),
-                ),
                 flow_ip_ttl: is_ip_flow.then_some(stats.ip_ttl),
                 flow_ip_flow_label: is_ipv6.then_some(stats.ip_flow_label),
 
                 flow_reverse_ip_dscp_id: is_ip_flow.then_some(stats.reverse_ip_dscp),
-                flow_reverse_ip_dscp_name: is_ip_flow.then_some(
-                    IpDscp::try_from_u8(stats.reverse_ip_dscp)
-                        .unwrap_or_default()
-                        .as_str(),
-                ),
                 flow_reverse_ip_ecn_id: is_ip_flow.then_some(stats.reverse_ip_ecn),
-                flow_reverse_ip_ecn_name: is_ip_flow.then_some(
-                    IpEcn::try_from_u8(stats.reverse_ip_ecn)
-                        .unwrap_or_default()
-                        .as_str(),
-                ),
                 flow_reverse_ip_ttl: is_ip_flow.then_some(stats.reverse_ip_ttl),
                 flow_reverse_ip_flow_label: is_ipv6.then_some(stats.reverse_ip_flow_label),
 
                 flow_tcp_flags_bits: is_tcp.then_some(stats.tcp_flags),
-                flow_tcp_flags_tags: is_tcp
-                    .then(|| TcpFlags::flags_from_bits(stats.tcp_flags).collect()),
                 flow_reverse_tcp_flags_bits: is_tcp.then_some(stats.reverse_tcp_flags),
-                flow_reverse_tcp_flags_tags: is_tcp
-                    .then(|| TcpFlags::flags_from_bits(stats.reverse_tcp_flags).collect()),
                 flow_tcp_handshake_latency: (is_tcp
                     && stats.tcp_syn_ns != 0
                     && stats.tcp_syn_ack_ns != 0)
@@ -1031,29 +1007,11 @@ impl FlowWorker {
                 }),
 
                 flow_icmp_type_id: (is_icmp || is_icmpv6).then_some(stats.icmp_type),
-                flow_icmp_type_name: icmp_type_name(is_icmp, is_icmpv6, stats.icmp_type),
                 flow_icmp_code_id: (is_icmp || is_icmpv6).then_some(stats.icmp_code),
-                flow_icmp_code_name: icmp_code_name(
-                    is_icmp,
-                    is_icmpv6,
-                    stats.icmp_type,
-                    stats.icmp_code,
-                ),
                 flow_reverse_icmp_type_id: (is_icmp || is_icmpv6)
                     .then_some(stats.reverse_icmp_type),
-                flow_reverse_icmp_type_name: icmp_type_name(
-                    is_icmp,
-                    is_icmpv6,
-                    stats.reverse_icmp_type,
-                ),
                 flow_reverse_icmp_code_id: (is_icmp || is_icmpv6)
                     .then_some(stats.reverse_icmp_code),
-                flow_reverse_icmp_code_name: icmp_code_name(
-                    is_icmp,
-                    is_icmpv6,
-                    stats.reverse_icmp_type,
-                    stats.reverse_icmp_code,
-                ),
 
                 flow_bytes_delta: 0,
                 flow_bytes_total: 0,
@@ -1497,37 +1455,6 @@ impl std::error::Error for BootTimeError {
     }
 }
 
-/// Resolve an ICMP type value to its human-readable name for the given IP version.
-///
-/// Returns `None` for non-ICMP protocols or unknown type values.
-fn icmp_type_name(is_icmp: bool, is_icmpv6: bool, icmp_type: u8) -> Option<&'static str> {
-    if is_icmp {
-        mermin_common::icmp::get_icmpv4_type_name(icmp_type)
-    } else if is_icmpv6 {
-        mermin_common::icmp::get_icmpv6_type_name(icmp_type)
-    } else {
-        None
-    }
-}
-
-/// Resolve an ICMP type+code pair to the human-readable code name for the given IP version.
-///
-/// Returns `None` for non-ICMP protocols or unknown type/code combinations.
-fn icmp_code_name(
-    is_icmp: bool,
-    is_icmpv6: bool,
-    icmp_type: u8,
-    icmp_code: u8,
-) -> Option<&'static str> {
-    if is_icmp {
-        mermin_common::icmp::get_icmpv4_code_name(icmp_type, icmp_code)
-    } else if is_icmpv6 {
-        mermin_common::icmp::get_icmpv6_code_name(icmp_type, icmp_code)
-    } else {
-        None
-    }
-}
-
 /// Hash a string for flow partitioning across pollers
 /// Record a flow span by reading from eBPF map, updating counters, and sending to exporter.
 /// Returns true if the flow should continue being tracked, false if export channel is closed.
@@ -1813,31 +1740,11 @@ async fn record_flow(
     if is_ip_flow {
         let attrs = flow_span.attrs_mut();
         attrs.flow_ip_dscp_id = Some(stats.ip_dscp);
-        attrs.flow_ip_dscp_name = Some(
-            IpDscp::try_from_u8(stats.ip_dscp)
-                .unwrap_or_default()
-                .as_str(),
-        );
         attrs.flow_ip_ecn_id = Some(stats.ip_ecn);
-        attrs.flow_ip_ecn_name = Some(
-            IpEcn::try_from_u8(stats.ip_ecn)
-                .unwrap_or_default()
-                .as_str(),
-        );
         attrs.flow_ip_ttl = Some(stats.ip_ttl);
 
         attrs.flow_reverse_ip_dscp_id = Some(stats.reverse_ip_dscp);
-        attrs.flow_reverse_ip_dscp_name = Some(
-            IpDscp::try_from_u8(stats.reverse_ip_dscp)
-                .unwrap_or_default()
-                .as_str(),
-        );
         attrs.flow_reverse_ip_ecn_id = Some(stats.reverse_ip_ecn);
-        attrs.flow_reverse_ip_ecn_name = Some(
-            IpEcn::try_from_u8(stats.reverse_ip_ecn)
-                .unwrap_or_default()
-                .as_str(),
-        );
         attrs.flow_reverse_ip_ttl = Some(stats.reverse_ip_ttl);
     }
 
