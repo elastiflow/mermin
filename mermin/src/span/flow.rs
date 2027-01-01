@@ -6,7 +6,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use mermin_common::{ConnectionState, TunnelType, eth::EtherType, ip::IpProto};
+use mermin_common::{
+    ConnectionState, TunnelType,
+    eth::EtherType,
+    ip::{IpDscp, IpEcn, IpProto},
+};
 use opentelemetry::{
     KeyValue, StringValue, Value,
     trace::{Span, SpanKind},
@@ -15,7 +19,7 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     otlp::trace::Traceable,
-    span::{direction::FlowDirection, tcp::TcpFlag},
+    span::{direction::FlowDirection, tcp::TcpFlags},
 };
 
 /// Flow End Reason based on RFC 5102 IPFIX Information Model
@@ -155,35 +159,19 @@ pub struct SpanAttributes {
     pub network_interface_name: Option<Arc<str>>,
     pub network_interface_mac: Option<Arc<str>>,
     pub flow_ip_dscp_id: Option<u8>,
-    pub flow_ip_dscp_name: Option<&'static str>,
     pub flow_ip_ecn_id: Option<u8>,
-    pub flow_ip_ecn_name: Option<&'static str>,
     pub flow_ip_ttl: Option<u8>,
     pub flow_ip_flow_label: Option<u32>,
     pub flow_reverse_ip_dscp_id: Option<u8>,
-    pub flow_reverse_ip_dscp_name: Option<&'static str>,
     pub flow_reverse_ip_ecn_id: Option<u8>,
-    pub flow_reverse_ip_ecn_name: Option<&'static str>,
     pub flow_reverse_ip_ttl: Option<u8>,
     pub flow_reverse_ip_flow_label: Option<u32>,
     pub flow_icmp_type_id: Option<u8>,
-    pub flow_icmp_type_name: Option<&'static str>,
     pub flow_icmp_code_id: Option<u8>,
-    pub flow_icmp_code_name: Option<&'static str>,
     pub flow_reverse_icmp_type_id: Option<u8>,
-    pub flow_reverse_icmp_type_name: Option<&'static str>,
     pub flow_reverse_icmp_code_id: Option<u8>,
-    pub flow_reverse_icmp_code_name: Option<&'static str>,
     pub flow_tcp_flags_bits: Option<u8>,
-    #[serde(serialize_with = "serialize_option_tcp_flags")]
-    pub flow_tcp_flags_tags: Option<Vec<TcpFlag>>,
     pub flow_reverse_tcp_flags_bits: Option<u8>,
-    #[serde(serialize_with = "serialize_option_tcp_flags")]
-    pub flow_reverse_tcp_flags_tags: Option<Vec<TcpFlag>>,
-    pub flow_ipsec_ah_spi: Option<u32>,
-    pub flow_ipsec_esp_spi: Option<u32>,
-    pub flow_ipsec_sender_index: Option<u32>,
-    pub flow_ipsec_receiver_index: Option<u32>,
 
     // Process Attributes (from eBPF LSM hooks)
     /// PID of the process that created/owns this flow (None if unknown)
@@ -223,6 +211,24 @@ pub struct SpanAttributes {
     /// Largest single request-to-response gap observed (nanoseconds).
     pub flow_tcp_txn_latency_max: Option<i64>,
 
+    /// Set only for tunneled, IP-in-IP, or IPsec flows, so normal tracked flows don't pay for it.
+    #[serde(flatten)]
+    pub tunnel: Option<Box<TunnelAttributes>>,
+
+    /// Set by the decorator once a span leaves the flow store, so tracked flows don't pay for it.
+    #[serde(flatten)]
+    pub k8s: Option<Box<K8sAttributes>>,
+}
+
+/// Tunnel, IP-in-IP, and IPsec encapsulation attributes.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TunnelAttributes {
+    // IPsec Attributes
+    pub flow_ipsec_ah_spi: Option<u32>,
+    pub flow_ipsec_esp_spi: Option<u32>,
+    pub flow_ipsec_sender_index: Option<u32>,
+    pub flow_ipsec_receiver_index: Option<u32>,
+
     // Ip-in-Ip Attributes
     #[serde(serialize_with = "serialize_option_ether_type")]
     pub ipip_network_type: Option<EtherType>,
@@ -245,8 +251,11 @@ pub struct SpanAttributes {
     pub tunnel_destination_port: Option<u16>,
     pub tunnel_id: Option<u32>,
     pub tunnel_ipsec_ah_spi: Option<u32>,
+}
 
-    // Kubernetes & Application Attributes
+/// Kubernetes and container attributes added at export.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct K8sAttributes {
     pub source_k8s_cluster_name: Option<Arc<str>>,
     pub source_k8s_cluster_uid: Option<Arc<str>>,
     pub source_k8s_node_annotations: Option<HashMap<String, Arc<str>>>,
@@ -340,33 +349,19 @@ impl Default for SpanAttributes {
             network_interface_name: None,
             network_interface_mac: None,
             flow_ip_dscp_id: None,
-            flow_ip_dscp_name: None,
             flow_ip_ecn_id: None,
-            flow_ip_ecn_name: None,
             flow_ip_ttl: None,
             flow_ip_flow_label: None,
             flow_reverse_ip_dscp_id: None,
-            flow_reverse_ip_dscp_name: None,
             flow_reverse_ip_ecn_id: None,
-            flow_reverse_ip_ecn_name: None,
             flow_reverse_ip_ttl: None,
             flow_reverse_ip_flow_label: None,
             flow_icmp_type_id: None,
-            flow_icmp_type_name: None,
             flow_icmp_code_id: None,
-            flow_icmp_code_name: None,
             flow_reverse_icmp_type_id: None,
-            flow_reverse_icmp_type_name: None,
             flow_reverse_icmp_code_id: None,
-            flow_reverse_icmp_code_name: None,
             flow_tcp_flags_bits: None,
-            flow_tcp_flags_tags: None,
             flow_reverse_tcp_flags_bits: None,
-            flow_reverse_tcp_flags_tags: None,
-            flow_ipsec_ah_spi: None,
-            flow_ipsec_esp_spi: None,
-            flow_ipsec_sender_index: None,
-            flow_ipsec_receiver_index: None,
             process_pid: None,
             process_executable_name: None,
             flow_bytes_delta: 0,
@@ -384,88 +379,8 @@ impl Default for SpanAttributes {
             flow_tcp_rndtrip_jitter: None,
             flow_tcp_txn_count: None,
             flow_tcp_txn_latency_max: None,
-            ipip_network_type: None,
-            ipip_network_transport: None,
-            ipip_source_address: None,
-            ipip_destination_address: None,
-            tunnel_type: None,
-            tunnel_network_interface_mac: None,
-            tunnel_network_type: None,
-            tunnel_network_transport: None,
-            tunnel_source_address: None,
-            tunnel_source_port: None,
-            tunnel_destination_address: None,
-            tunnel_destination_port: None,
-            tunnel_id: None,
-            tunnel_ipsec_ah_spi: None,
-            source_k8s_cluster_name: None,
-            source_k8s_cluster_uid: None,
-            source_k8s_node_annotations: None,
-            source_k8s_node_name: None,
-            source_k8s_node_uid: None,
-            source_k8s_namespace_name: None,
-            source_k8s_pod_annotations: None,
-            source_k8s_pod_name: None,
-            source_k8s_pod_uid: None,
-            source_k8s_container_name: None,
-            source_k8s_deployment_annotations: None,
-            source_k8s_deployment_name: None,
-            source_k8s_deployment_uid: None,
-            source_k8s_replicaset_annotations: None,
-            source_k8s_replicaset_name: None,
-            source_k8s_replicaset_uid: None,
-            source_k8s_statefulset_annotations: None,
-            source_k8s_statefulset_name: None,
-            source_k8s_statefulset_uid: None,
-            source_k8s_daemonset_annotations: None,
-            source_k8s_daemonset_name: None,
-            source_k8s_daemonset_uid: None,
-            source_k8s_job_annotations: None,
-            source_k8s_job_name: None,
-            source_k8s_job_uid: None,
-            source_k8s_cronjob_annotations: None,
-            source_k8s_cronjob_name: None,
-            source_k8s_cronjob_uid: None,
-            source_k8s_service_annotations: None,
-            source_k8s_service_name: None,
-            source_k8s_service_uid: None,
-            destination_k8s_cluster_name: None,
-            destination_k8s_cluster_uid: None,
-            destination_k8s_node_annotations: None,
-            destination_k8s_node_name: None,
-            destination_k8s_node_uid: None,
-            destination_k8s_namespace_name: None,
-            destination_k8s_pod_annotations: None,
-            destination_k8s_pod_name: None,
-            destination_k8s_pod_uid: None,
-            destination_k8s_container_name: None,
-            destination_k8s_deployment_annotations: None,
-            destination_k8s_deployment_name: None,
-            destination_k8s_deployment_uid: None,
-            destination_k8s_replicaset_annotations: None,
-            destination_k8s_replicaset_name: None,
-            destination_k8s_replicaset_uid: None,
-            destination_k8s_statefulset_annotations: None,
-            destination_k8s_statefulset_name: None,
-            destination_k8s_statefulset_uid: None,
-            destination_k8s_daemonset_annotations: None,
-            destination_k8s_daemonset_name: None,
-            destination_k8s_daemonset_uid: None,
-            destination_k8s_job_annotations: None,
-            destination_k8s_job_name: None,
-            destination_k8s_job_uid: None,
-            destination_k8s_cronjob_annotations: None,
-            destination_k8s_cronjob_name: None,
-            destination_k8s_cronjob_uid: None,
-            destination_k8s_service_annotations: None,
-            destination_k8s_service_name: None,
-            destination_k8s_service_uid: None,
-            network_policies_ingress: None,
-            network_policies_egress: None,
-            source_container_name: None,
-            source_container_image_name: None,
-            destination_container_name: None,
-            destination_container_image_name: None,
+            tunnel: None,
+            k8s: None,
         }
     }
 }
@@ -521,6 +436,8 @@ impl Traceable for FlowSpan {
 
     fn record(&self, mut span: opentelemetry_sdk::trace::Span) -> opentelemetry_sdk::trace::Span {
         let mut kvs = Vec::with_capacity(115);
+        let no_k8s = K8sAttributes::default();
+        let k8s = self.attributes.k8s.as_deref().unwrap_or(&no_k8s);
 
         macro_rules! flatten_annotations {
             ($prefix:literal, $map:expr) => {
@@ -614,15 +531,17 @@ impl Traceable for FlowSpan {
         }
         if let Some(value) = self.attributes.flow_ip_dscp_id {
             kvs.push(KeyValue::new("flow.ip.dscp.id", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_ip_dscp_name {
-            kvs.push(KeyValue::new("flow.ip.dscp.name", value));
+            kvs.push(KeyValue::new(
+                "flow.ip.dscp.name",
+                IpDscp::try_from_u8(value).unwrap_or_default().as_str(),
+            ));
         }
         if let Some(value) = self.attributes.flow_ip_ecn_id {
             kvs.push(KeyValue::new("flow.ip.ecn.id", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_ip_ecn_name {
-            kvs.push(KeyValue::new("flow.ip.ecn.name", value));
+            kvs.push(KeyValue::new(
+                "flow.ip.ecn.name",
+                IpEcn::try_from_u8(value).unwrap_or_default().as_str(),
+            ));
         }
         if let Some(value) = self.attributes.flow_ip_ttl {
             kvs.push(KeyValue::new("flow.ip.ttl", value as i64));
@@ -642,36 +561,39 @@ impl Traceable for FlowSpan {
         if let Some(value) = self.attributes.flow_reverse_ip_flow_label {
             kvs.push(KeyValue::new("flow.reverse.ip.flow_label", value as i64));
         }
-        if let Some(value) = self.attributes.flow_icmp_type_id {
-            kvs.push(KeyValue::new("flow.icmp.type.id", value as i64));
+        let is_icmp = self.attributes.network_transport == IpProto::Icmp;
+        let is_icmpv6 = self.attributes.network_transport == IpProto::Ipv6Icmp;
+        if let Some(type_id) = self.attributes.flow_icmp_type_id {
+            kvs.push(KeyValue::new("flow.icmp.type.id", type_id as i64));
+            if let Some(name) = icmp_type_name(is_icmp, is_icmpv6, type_id) {
+                kvs.push(KeyValue::new("flow.icmp.type.name", name));
+            }
         }
-        if let Some(value) = self.attributes.flow_icmp_type_name {
-            kvs.push(KeyValue::new("flow.icmp.type.name", value));
+        if let Some(code_id) = self.attributes.flow_icmp_code_id {
+            kvs.push(KeyValue::new("flow.icmp.code.id", code_id as i64));
+            if let Some(type_id) = self.attributes.flow_icmp_type_id
+                && let Some(name) = icmp_code_name(is_icmp, is_icmpv6, type_id, code_id)
+            {
+                kvs.push(KeyValue::new("flow.icmp.code.name", name));
+            }
         }
-        if let Some(value) = self.attributes.flow_icmp_code_id {
-            kvs.push(KeyValue::new("flow.icmp.code.id", value as i64));
+        if let Some(type_id) = self.attributes.flow_reverse_icmp_type_id {
+            kvs.push(KeyValue::new("flow.reverse.icmp.type.id", type_id as i64));
+            if let Some(name) = icmp_type_name(is_icmp, is_icmpv6, type_id) {
+                kvs.push(KeyValue::new("flow.reverse.icmp.type.name", name));
+            }
         }
-        if let Some(value) = self.attributes.flow_icmp_code_name {
-            kvs.push(KeyValue::new("flow.icmp.code.name", value));
-        }
-        if let Some(value) = self.attributes.flow_reverse_icmp_type_id {
-            kvs.push(KeyValue::new("flow.reverse.icmp.type.id", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_reverse_icmp_type_name {
-            kvs.push(KeyValue::new("flow.reverse.icmp.type.name", value));
-        }
-        if let Some(value) = self.attributes.flow_reverse_icmp_code_id {
-            kvs.push(KeyValue::new("flow.reverse.icmp.code.id", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_reverse_icmp_code_name {
-            kvs.push(KeyValue::new("flow.reverse.icmp.code.name", value));
+        if let Some(code_id) = self.attributes.flow_reverse_icmp_code_id {
+            kvs.push(KeyValue::new("flow.reverse.icmp.code.id", code_id as i64));
+            if let Some(type_id) = self.attributes.flow_reverse_icmp_type_id
+                && let Some(name) = icmp_code_name(is_icmp, is_icmpv6, type_id, code_id)
+            {
+                kvs.push(KeyValue::new("flow.reverse.icmp.code.name", name));
+            }
         }
         if let Some(value) = self.attributes.flow_tcp_flags_bits {
             kvs.push(KeyValue::new("flow.tcp.flags.bits", value as i64));
-        }
-        if let Some(ref value) = self.attributes.flow_tcp_flags_tags {
-            let flag_values: Vec<StringValue> = value
-                .iter()
+            let flag_values: Vec<StringValue> = TcpFlags::flags_from_bits(value)
                 .map(|f| StringValue::from(f.as_str()))
                 .collect();
             kvs.push(KeyValue::new(
@@ -681,28 +603,13 @@ impl Traceable for FlowSpan {
         }
         if let Some(value) = self.attributes.flow_reverse_tcp_flags_bits {
             kvs.push(KeyValue::new("flow.reverse.tcp.flags.bits", value as i64));
-        }
-        if let Some(ref value) = self.attributes.flow_reverse_tcp_flags_tags {
-            let flag_values: Vec<StringValue> = value
-                .iter()
+            let flag_values: Vec<StringValue> = TcpFlags::flags_from_bits(value)
                 .map(|f| StringValue::from(f.as_str()))
                 .collect();
             kvs.push(KeyValue::new(
                 "flow.reverse.tcp.flags.tags",
                 Value::Array(flag_values.into()),
             ));
-        }
-        if let Some(value) = self.attributes.flow_ipsec_ah_spi {
-            kvs.push(KeyValue::new("flow.ipsec.ah.spi", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_ipsec_esp_spi {
-            kvs.push(KeyValue::new("flow.ipsec.esp.spi", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_ipsec_sender_index {
-            kvs.push(KeyValue::new("flow.ipsec.sender.index", value as i64));
-        }
-        if let Some(value) = self.attributes.flow_ipsec_receiver_index {
-            kvs.push(KeyValue::new("flow.ipsec.receiver.index", value as i64));
         }
         if let Some(value) = self.attributes.flow_tcp_handshake_latency {
             kvs.push(KeyValue::new("flow.tcp.handshake.latency", value));
@@ -725,87 +632,98 @@ impl Traceable for FlowSpan {
         if let Some(value) = self.attributes.flow_tcp_txn_latency_max {
             kvs.push(KeyValue::new("flow.tcp.txn.latency.max", value));
         }
-        if let Some(ref value) = self.attributes.ipip_network_type {
-            kvs.push(KeyValue::new("ipip.network.type", value.as_str()));
+        if let Some(ref tunnel) = self.attributes.tunnel {
+            if let Some(value) = tunnel.flow_ipsec_ah_spi {
+                kvs.push(KeyValue::new("flow.ipsec.ah.spi", value as i64));
+            }
+            if let Some(value) = tunnel.flow_ipsec_esp_spi {
+                kvs.push(KeyValue::new("flow.ipsec.esp.spi", value as i64));
+            }
+            if let Some(value) = tunnel.flow_ipsec_sender_index {
+                kvs.push(KeyValue::new("flow.ipsec.sender.index", value as i64));
+            }
+            if let Some(value) = tunnel.flow_ipsec_receiver_index {
+                kvs.push(KeyValue::new("flow.ipsec.receiver.index", value as i64));
+            }
+            if let Some(ref value) = tunnel.ipip_network_type {
+                kvs.push(KeyValue::new("ipip.network.type", value.as_str()));
+            }
+            if let Some(ref value) = tunnel.ipip_network_transport {
+                kvs.push(KeyValue::new("ipip.network.transport", value.as_str()));
+            }
+            if let Some(ref value) = tunnel.ipip_source_address {
+                kvs.push(KeyValue::new("ipip.source.address", Arc::clone(value)));
+            }
+            if let Some(ref value) = tunnel.ipip_destination_address {
+                kvs.push(KeyValue::new("ipip.destination.address", Arc::clone(value)));
+            }
+            if let Some(ref value) = tunnel.tunnel_type {
+                kvs.push(KeyValue::new("tunnel.type", value.as_str()));
+            }
+            if let Some(ref value) = tunnel.tunnel_network_interface_mac {
+                kvs.push(KeyValue::new(
+                    "tunnel.network.interface.mac",
+                    Arc::clone(value),
+                ));
+            }
+            if let Some(value) = tunnel.tunnel_network_type {
+                kvs.push(KeyValue::new("tunnel.network.type", value.as_str()));
+            }
+            if let Some(value) = tunnel.tunnel_network_transport {
+                kvs.push(KeyValue::new("tunnel.network.transport", value.as_str()));
+            }
+            if let Some(ref value) = tunnel.tunnel_source_address {
+                kvs.push(KeyValue::new("tunnel.source.address", Arc::clone(value)));
+            }
+            if let Some(value) = tunnel.tunnel_source_port {
+                kvs.push(KeyValue::new("tunnel.source.port", value as i64));
+            }
+            if let Some(ref value) = tunnel.tunnel_destination_address {
+                kvs.push(KeyValue::new(
+                    "tunnel.destination.address",
+                    Arc::clone(value),
+                ));
+            }
+            if let Some(value) = tunnel.tunnel_destination_port {
+                kvs.push(KeyValue::new("tunnel.destination.port", value as i64));
+            }
+            if let Some(value) = tunnel.tunnel_id {
+                kvs.push(KeyValue::new("tunnel.id", value as i64));
+            }
+            if let Some(value) = tunnel.tunnel_ipsec_ah_spi {
+                kvs.push(KeyValue::new("tunnel.ipsec.ah.spi", value as i64));
+            }
         }
-        if let Some(ref value) = self.attributes.ipip_network_transport {
-            kvs.push(KeyValue::new("ipip.network.transport", value.as_str()));
-        }
-        if let Some(ref value) = self.attributes.ipip_source_address {
-            kvs.push(KeyValue::new("ipip.source.address", Arc::clone(value)));
-        }
-        if let Some(ref value) = self.attributes.ipip_destination_address {
-            kvs.push(KeyValue::new("ipip.destination.address", Arc::clone(value)));
-        }
-        if let Some(ref value) = self.attributes.tunnel_type {
-            kvs.push(KeyValue::new("tunnel.type", value.as_str()));
-        }
-        if let Some(ref value) = self.attributes.tunnel_network_interface_mac {
-            kvs.push(KeyValue::new(
-                "tunnel.network.interface.mac",
-                Arc::clone(value),
-            ));
-        }
-        if let Some(value) = self.attributes.tunnel_network_type {
-            kvs.push(KeyValue::new("tunnel.network.type", value.as_str()));
-        }
-        if let Some(value) = self.attributes.tunnel_network_transport {
-            kvs.push(KeyValue::new("tunnel.network.transport", value.as_str()));
-        }
-        if let Some(ref value) = self.attributes.tunnel_source_address {
-            kvs.push(KeyValue::new("tunnel.source.address", Arc::clone(value)));
-        }
-        if let Some(value) = self.attributes.tunnel_source_port {
-            kvs.push(KeyValue::new("tunnel.source.port", value as i64));
-        }
-        if let Some(ref value) = self.attributes.tunnel_destination_address {
-            kvs.push(KeyValue::new(
-                "tunnel.destination.address",
-                Arc::clone(value),
-            ));
-        }
-        if let Some(value) = self.attributes.tunnel_destination_port {
-            kvs.push(KeyValue::new("tunnel.destination.port", value as i64));
-        }
-        if let Some(value) = self.attributes.tunnel_id {
-            kvs.push(KeyValue::new("tunnel.id", value as i64));
-        }
-        if let Some(value) = self.attributes.tunnel_ipsec_ah_spi {
-            kvs.push(KeyValue::new("tunnel.ipsec.ah.spi", value as i64));
-        }
-        if let Some(ref value) = self.attributes.source_k8s_cluster_name {
+        if let Some(ref value) = k8s.source_k8s_cluster_name {
             kvs.push(KeyValue::new("source.k8s.cluster.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_cluster_uid {
+        if let Some(ref value) = k8s.source_k8s_cluster_uid {
             kvs.push(KeyValue::new("source.k8s.cluster.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.node.annotations",
-            self.attributes.source_k8s_node_annotations
+            k8s.source_k8s_node_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_node_name {
+        if let Some(ref value) = k8s.source_k8s_node_name {
             kvs.push(KeyValue::new("source.k8s.node.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_node_uid {
+        if let Some(ref value) = k8s.source_k8s_node_uid {
             kvs.push(KeyValue::new("source.k8s.node.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_namespace_name {
+        if let Some(ref value) = k8s.source_k8s_namespace_name {
             kvs.push(KeyValue::new(
                 "source.k8s.namespace.name",
                 Arc::clone(value),
             ));
         }
-        flatten_annotations!(
-            "source.k8s.pod.annotations",
-            self.attributes.source_k8s_pod_annotations
-        );
-        if let Some(ref value) = self.attributes.source_k8s_pod_name {
+        flatten_annotations!("source.k8s.pod.annotations", k8s.source_k8s_pod_annotations);
+        if let Some(ref value) = k8s.source_k8s_pod_name {
             kvs.push(KeyValue::new("source.k8s.pod.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_pod_uid {
+        if let Some(ref value) = k8s.source_k8s_pod_uid {
             kvs.push(KeyValue::new("source.k8s.pod.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_container_name {
+        if let Some(ref value) = k8s.source_k8s_container_name {
             kvs.push(KeyValue::new(
                 "source.k8s.container.name",
                 Arc::clone(value),
@@ -813,15 +731,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.deployment.annotations",
-            self.attributes.source_k8s_deployment_annotations
+            k8s.source_k8s_deployment_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_deployment_name {
+        if let Some(ref value) = k8s.source_k8s_deployment_name {
             kvs.push(KeyValue::new(
                 "source.k8s.deployment.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_deployment_uid {
+        if let Some(ref value) = k8s.source_k8s_deployment_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.deployment.uid",
                 Arc::clone(value),
@@ -829,15 +747,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.replicaset.annotations",
-            self.attributes.source_k8s_replicaset_annotations
+            k8s.source_k8s_replicaset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_replicaset_name {
+        if let Some(ref value) = k8s.source_k8s_replicaset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.replicaset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_replicaset_uid {
+        if let Some(ref value) = k8s.source_k8s_replicaset_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.replicaset.uid",
                 Arc::clone(value),
@@ -845,15 +763,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.statefulset.annotations",
-            self.attributes.source_k8s_statefulset_annotations
+            k8s.source_k8s_statefulset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_statefulset_name {
+        if let Some(ref value) = k8s.source_k8s_statefulset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.statefulset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_statefulset_uid {
+        if let Some(ref value) = k8s.source_k8s_statefulset_uid {
             kvs.push(KeyValue::new(
                 "source.k8s.statefulset.uid",
                 Arc::clone(value),
@@ -861,54 +779,51 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "source.k8s.daemonset.annotations",
-            self.attributes.source_k8s_daemonset_annotations
+            k8s.source_k8s_daemonset_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_daemonset_name {
+        if let Some(ref value) = k8s.source_k8s_daemonset_name {
             kvs.push(KeyValue::new(
                 "source.k8s.daemonset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.source_k8s_daemonset_uid {
+        if let Some(ref value) = k8s.source_k8s_daemonset_uid {
             kvs.push(KeyValue::new("source.k8s.daemonset.uid", Arc::clone(value)));
         }
-        flatten_annotations!(
-            "source.k8s.job.annotations",
-            self.attributes.source_k8s_job_annotations
-        );
-        if let Some(ref value) = self.attributes.source_k8s_job_name {
+        flatten_annotations!("source.k8s.job.annotations", k8s.source_k8s_job_annotations);
+        if let Some(ref value) = k8s.source_k8s_job_name {
             kvs.push(KeyValue::new("source.k8s.job.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_job_uid {
+        if let Some(ref value) = k8s.source_k8s_job_uid {
             kvs.push(KeyValue::new("source.k8s.job.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.cronjob.annotations",
-            self.attributes.source_k8s_cronjob_annotations
+            k8s.source_k8s_cronjob_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_cronjob_name {
+        if let Some(ref value) = k8s.source_k8s_cronjob_name {
             kvs.push(KeyValue::new("source.k8s.cronjob.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_cronjob_uid {
+        if let Some(ref value) = k8s.source_k8s_cronjob_uid {
             kvs.push(KeyValue::new("source.k8s.cronjob.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "source.k8s.service.annotations",
-            self.attributes.source_k8s_service_annotations
+            k8s.source_k8s_service_annotations
         );
-        if let Some(ref value) = self.attributes.source_k8s_service_name {
+        if let Some(ref value) = k8s.source_k8s_service_name {
             kvs.push(KeyValue::new("source.k8s.service.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_k8s_service_uid {
+        if let Some(ref value) = k8s.source_k8s_service_uid {
             kvs.push(KeyValue::new("source.k8s.service.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cluster_name {
+        if let Some(ref value) = k8s.destination_k8s_cluster_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.cluster.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cluster_uid {
+        if let Some(ref value) = k8s.destination_k8s_cluster_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.cluster.uid",
                 Arc::clone(value),
@@ -916,18 +831,18 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.node.annotations",
-            self.attributes.destination_k8s_node_annotations
+            k8s.destination_k8s_node_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_node_name {
+        if let Some(ref value) = k8s.destination_k8s_node_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.node.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_node_uid {
+        if let Some(ref value) = k8s.destination_k8s_node_uid {
             kvs.push(KeyValue::new("destination.k8s.node.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_namespace_name {
+        if let Some(ref value) = k8s.destination_k8s_namespace_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.namespace.name",
                 Arc::clone(value),
@@ -935,15 +850,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.pod.annotations",
-            self.attributes.destination_k8s_pod_annotations
+            k8s.destination_k8s_pod_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_pod_name {
+        if let Some(ref value) = k8s.destination_k8s_pod_name {
             kvs.push(KeyValue::new("destination.k8s.pod.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_pod_uid {
+        if let Some(ref value) = k8s.destination_k8s_pod_uid {
             kvs.push(KeyValue::new("destination.k8s.pod.uid", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_container_name {
+        if let Some(ref value) = k8s.destination_k8s_container_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.container.name",
                 Arc::clone(value),
@@ -951,15 +866,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.deployment.annotations",
-            self.attributes.destination_k8s_deployment_annotations
+            k8s.destination_k8s_deployment_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_deployment_name {
+        if let Some(ref value) = k8s.destination_k8s_deployment_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.deployment.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_deployment_uid {
+        if let Some(ref value) = k8s.destination_k8s_deployment_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.deployment.uid",
                 Arc::clone(value),
@@ -967,15 +882,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.replicaset.annotations",
-            self.attributes.destination_k8s_replicaset_annotations
+            k8s.destination_k8s_replicaset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_replicaset_name {
+        if let Some(ref value) = k8s.destination_k8s_replicaset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.replicaset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_replicaset_uid {
+        if let Some(ref value) = k8s.destination_k8s_replicaset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.replicaset.uid",
                 Arc::clone(value),
@@ -983,15 +898,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.statefulset.annotations",
-            self.attributes.destination_k8s_statefulset_annotations
+            k8s.destination_k8s_statefulset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_statefulset_name {
+        if let Some(ref value) = k8s.destination_k8s_statefulset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.statefulset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_statefulset_uid {
+        if let Some(ref value) = k8s.destination_k8s_statefulset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.statefulset.uid",
                 Arc::clone(value),
@@ -999,15 +914,15 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.daemonset.annotations",
-            self.attributes.destination_k8s_daemonset_annotations
+            k8s.destination_k8s_daemonset_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_daemonset_name {
+        if let Some(ref value) = k8s.destination_k8s_daemonset_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.daemonset.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_daemonset_uid {
+        if let Some(ref value) = k8s.destination_k8s_daemonset_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.daemonset.uid",
                 Arc::clone(value),
@@ -1015,25 +930,25 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.job.annotations",
-            self.attributes.destination_k8s_job_annotations
+            k8s.destination_k8s_job_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_job_name {
+        if let Some(ref value) = k8s.destination_k8s_job_name {
             kvs.push(KeyValue::new("destination.k8s.job.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_job_uid {
+        if let Some(ref value) = k8s.destination_k8s_job_uid {
             kvs.push(KeyValue::new("destination.k8s.job.uid", Arc::clone(value)));
         }
         flatten_annotations!(
             "destination.k8s.cronjob.annotations",
-            self.attributes.destination_k8s_cronjob_annotations
+            k8s.destination_k8s_cronjob_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_cronjob_name {
+        if let Some(ref value) = k8s.destination_k8s_cronjob_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.cronjob.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_cronjob_uid {
+        if let Some(ref value) = k8s.destination_k8s_cronjob_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.cronjob.uid",
                 Arc::clone(value),
@@ -1041,24 +956,24 @@ impl Traceable for FlowSpan {
         }
         flatten_annotations!(
             "destination.k8s.service.annotations",
-            self.attributes.destination_k8s_service_annotations
+            k8s.destination_k8s_service_annotations
         );
-        if let Some(ref value) = self.attributes.destination_k8s_service_name {
+        if let Some(ref value) = k8s.destination_k8s_service_name {
             kvs.push(KeyValue::new(
                 "destination.k8s.service.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_k8s_service_uid {
+        if let Some(ref value) = k8s.destination_k8s_service_uid {
             kvs.push(KeyValue::new(
                 "destination.k8s.service.uid",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.network_policies_ingress {
+        if let Some(ref value) = k8s.network_policies_ingress {
             kvs.push(KeyValue::new("network.policies.ingress", value.join(",")));
         }
-        if let Some(ref value) = self.attributes.network_policies_egress {
+        if let Some(ref value) = k8s.network_policies_egress {
             kvs.push(KeyValue::new("network.policies.egress", value.join(",")));
         }
         if let Some(value) = self.attributes.process_pid {
@@ -1067,22 +982,22 @@ impl Traceable for FlowSpan {
         if let Some(ref value) = self.attributes.process_executable_name {
             kvs.push(KeyValue::new("process.executable.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_container_name {
+        if let Some(ref value) = k8s.source_container_name {
             kvs.push(KeyValue::new("source.container.name", Arc::clone(value)));
         }
-        if let Some(ref value) = self.attributes.source_container_image_name {
+        if let Some(ref value) = k8s.source_container_image_name {
             kvs.push(KeyValue::new(
                 "source.container.image.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_container_name {
+        if let Some(ref value) = k8s.destination_container_name {
             kvs.push(KeyValue::new(
                 "destination.container.name",
                 Arc::clone(value),
             ));
         }
-        if let Some(ref value) = self.attributes.destination_container_image_name {
+        if let Some(ref value) = k8s.destination_container_image_name {
             kvs.push(KeyValue::new(
                 "destination.container.image.name",
                 Arc::clone(value),
@@ -1203,19 +1118,34 @@ where
     }
 }
 
-fn serialize_option_tcp_flags<S>(
-    flags: &Option<Vec<TcpFlag>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match flags {
-        Some(flag_vec) => {
-            let flag_strings: Vec<&str> = flag_vec.iter().map(|f| f.as_str()).collect();
-            serializer.collect_seq(flag_strings)
-        }
-        None => serializer.serialize_none(),
+/// Resolve an ICMP type value to its human-readable name for the given IP version.
+///
+/// Returns `None` for non-ICMP protocols or unknown type values.
+fn icmp_type_name(is_icmp: bool, is_icmpv6: bool, icmp_type: u8) -> Option<&'static str> {
+    if is_icmp {
+        mermin_common::icmp::get_icmpv4_type_name(icmp_type)
+    } else if is_icmpv6 {
+        mermin_common::icmp::get_icmpv6_type_name(icmp_type)
+    } else {
+        None
+    }
+}
+
+/// Resolve an ICMP type+code pair to the human-readable code name for the given IP version.
+///
+/// Returns `None` for non-ICMP protocols or unknown type/code combinations.
+fn icmp_code_name(
+    is_icmp: bool,
+    is_icmpv6: bool,
+    icmp_type: u8,
+    icmp_code: u8,
+) -> Option<&'static str> {
+    if is_icmp {
+        mermin_common::icmp::get_icmpv4_code_name(icmp_type, icmp_code)
+    } else if is_icmpv6 {
+        mermin_common::icmp::get_icmpv6_code_name(icmp_type, icmp_code)
+    } else {
+        None
     }
 }
 
@@ -1403,7 +1333,7 @@ mod tests {
         assert_eq!(attrs.flow_bytes_total, 0);
         assert_eq!(attrs.flow_packets_delta, 0);
         assert_eq!(attrs.flow_packets_total, 0);
-        assert_eq!(attrs.tunnel_type, None);
+        assert!(attrs.tunnel.is_none());
         assert_eq!(attrs.network_interface_index, None);
         assert_eq!(attrs.network_interface_name, None);
     }
@@ -1604,19 +1534,150 @@ mod tests {
     #[test]
     fn test_span_attributes_with_k8s_metadata() {
         let mut attrs = SpanAttributes::default();
-        attrs.source_k8s_pod_name = Some(Arc::from("test-pod"));
-        attrs.source_k8s_namespace_name = Some(Arc::from("test-namespace"));
-        attrs.destination_k8s_service_name = Some(Arc::from("test-service"));
+        let k8s = attrs.k8s.get_or_insert_default();
+        k8s.source_k8s_pod_name = Some(Arc::from("test-pod"));
+        k8s.source_k8s_namespace_name = Some(Arc::from("test-namespace"));
+        k8s.destination_k8s_service_name = Some(Arc::from("test-service"));
 
-        assert_eq!(attrs.source_k8s_pod_name.as_deref(), Some("test-pod"));
+        assert_eq!(k8s.source_k8s_pod_name.as_deref(), Some("test-pod"));
         assert_eq!(
-            attrs.source_k8s_namespace_name.as_deref(),
+            k8s.source_k8s_namespace_name.as_deref(),
             Some("test-namespace")
         );
         assert_eq!(
-            attrs.destination_k8s_service_name.as_deref(),
+            k8s.destination_k8s_service_name.as_deref(),
             Some("test-service")
         );
+    }
+
+    #[test]
+    fn test_tracked_flows_stay_small() {
+        // One of these is held per tracked flow, up to flow_stats_capacity of them.
+        let attrs = SpanAttributes::default();
+        assert!(attrs.k8s.is_none());
+        assert!(attrs.tunnel.is_none());
+        assert!(size_of::<SpanAttributes>() < 512);
+    }
+
+    #[test]
+    fn test_record_exports_tunnel_and_derived_attributes() {
+        use mermin_common::tcp::{TCP_FLAG_ACK, TCP_FLAG_SYN};
+        use opentelemetry::trace::{Tracer, TracerProvider};
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::default();
+        let mut flow_span = FlowSpan {
+            start_time: std::time::UNIX_EPOCH,
+            end_time: std::time::UNIX_EPOCH,
+            span_kind: SpanKind::Internal,
+            attributes: Arc::new(SpanAttributes::default()),
+            flow_key: None,
+            last_recorded_packets: 0,
+            last_recorded_bytes: 0,
+            last_recorded_reverse_packets: 0,
+            last_recorded_reverse_bytes: 0,
+            boot_time_offset: 0,
+            trace_id: None,
+            last_recorded_time: std::time::UNIX_EPOCH,
+            last_activity_time: std::time::UNIX_EPOCH,
+            timeout_duration: Duration::from_secs(0),
+        };
+        let attrs_map = |flow_span: &FlowSpan| -> HashMap<String, Value> {
+            let span = flow_span.record(provider.tracer("test").start("flow"));
+            span.exported_data()
+                .unwrap()
+                .attributes
+                .into_iter()
+                .map(|kv| (kv.key.to_string(), kv.value))
+                .collect()
+        };
+
+        let initial = attrs_map(&flow_span);
+        assert!(!initial.keys().any(|k| k.starts_with("tunnel.")));
+        assert!(!initial.keys().any(|k| k.starts_with("ipip.")));
+        assert!(!initial.keys().any(|k| k.starts_with("flow.ipsec.")));
+
+        {
+            let attrs = flow_span.attrs_mut();
+            attrs.flow_ip_dscp_id = Some(46);
+            attrs.flow_ip_ecn_id = Some(3);
+            attrs.flow_tcp_flags_bits = Some(TCP_FLAG_SYN | TCP_FLAG_ACK);
+            attrs.network_transport = IpProto::Icmp;
+            attrs.flow_icmp_type_id = Some(3);
+            attrs.flow_icmp_code_id = Some(3);
+            let tunnel = attrs.tunnel.get_or_insert_default();
+            tunnel.tunnel_type = Some(TunnelType::Vxlan);
+            tunnel.ipip_source_address = Some(Arc::from("10.0.0.1"));
+            tunnel.flow_ipsec_esp_spi = Some(42);
+        }
+
+        let exported = attrs_map(&flow_span);
+        assert_eq!(
+            exported.get("flow.ip.dscp.name"),
+            Some(&Value::String(StringValue::from("ef")))
+        );
+        assert_eq!(
+            exported.get("flow.ip.ecn.name"),
+            Some(&Value::String(StringValue::from("ce")))
+        );
+        assert_eq!(
+            exported.get("flow.tcp.flags.tags"),
+            Some(&Value::Array(
+                vec![StringValue::from("syn"), StringValue::from("ack")].into()
+            ))
+        );
+        assert_eq!(
+            exported.get("flow.icmp.type.name"),
+            Some(&Value::String(StringValue::from("destination_unreachable")))
+        );
+        assert_eq!(
+            exported.get("flow.icmp.code.name"),
+            Some(&Value::String(StringValue::from("port_unreachable")))
+        );
+        assert_eq!(
+            exported.get("tunnel.type"),
+            Some(&Value::String(StringValue::from("vxlan")))
+        );
+        assert_eq!(
+            exported.get("ipip.source.address"),
+            Some(&Value::String(StringValue::from("10.0.0.1")))
+        );
+        assert_eq!(exported.get("flow.ipsec.esp.spi"), Some(&Value::I64(42)));
+    }
+
+    #[test]
+    fn test_record_exports_k8s_attributes() {
+        use opentelemetry::trace::{Tracer, TracerProvider};
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::default();
+        let mut flow_span = FlowSpan {
+            start_time: std::time::UNIX_EPOCH,
+            end_time: std::time::UNIX_EPOCH,
+            span_kind: SpanKind::Internal,
+            attributes: Arc::new(SpanAttributes::default()),
+            flow_key: None,
+            last_recorded_packets: 0,
+            last_recorded_bytes: 0,
+            last_recorded_reverse_packets: 0,
+            last_recorded_reverse_bytes: 0,
+            boot_time_offset: 0,
+            trace_id: None,
+            last_recorded_time: std::time::UNIX_EPOCH,
+            last_activity_time: std::time::UNIX_EPOCH,
+            timeout_duration: Duration::from_secs(0),
+        };
+        let keys = |flow_span: &FlowSpan| -> Vec<String> {
+            let span = flow_span.record(provider.tracer("test").start("flow"));
+            let attributes = span.exported_data().unwrap().attributes;
+            attributes.iter().map(|kv| kv.key.to_string()).collect()
+        };
+        assert!(!keys(&flow_span).iter().any(|k| k.contains("k8s")));
+
+        let k8s = flow_span.attrs_mut().k8s.get_or_insert_default();
+        k8s.source_k8s_pod_name = Some(Arc::from("test-pod"));
+        k8s.network_policies_ingress = Some(vec!["ns/allow".to_string()]);
+        let keys = keys(&flow_span);
+        assert!(keys.contains(&"source.k8s.pod.name".to_string()));
+        assert!(keys.contains(&"network.policies.ingress".to_string()));
     }
 
     #[test]

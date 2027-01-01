@@ -65,6 +65,11 @@ use crate::{
     span::producer::FlowSpanProducer,
 };
 
+/// glibc keeps freed memory in up to 8 arenas per core, so RSS grew with the core count.
+#[cfg(target_env = "gnu")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 async fn shutdown_exporter_gracefully(
     exporter: Arc<dyn TraceableExporter>,
     timeout_duration: Duration,

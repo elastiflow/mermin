@@ -119,6 +119,7 @@ USER root
 
 WORKDIR ${APP_ROOT}
 
+# jemalloc aborts on kernels with pages larger than it was built for, and some arm64 distros use 64K (2^16)
 # Build dependencies (hack, https://github.com/rust-lang/cargo/issues/2644#issuecomment-2335499312)
 # Cleanup everything related Mermin code in "./target" afterwards
 COPY --parents **/rust-toolchain.toml **/rustfmt.toml ./
@@ -128,14 +129,14 @@ COPY --from=dependency-hack --parents ${APP_ROOT}/**/Cargo.lock ${APP_ROOT}/**/C
 # --parents copies everything to the ${APP_ROOT}${APP_ROOT} ("/app/app") subdir
 RUN mv ${APP_ROOT}${APP_ROOT}/* ./ && rm -rf ${APP_ROOT}${APP_ROOT}
 RUN find . -type d | while read -r i; do mkdir -p "$i/src"; echo 'fn main() {}' > "$i/src/main.rs"; echo '// dummy line' > "$i/src/lib.rs"; done \
-  && cargo build --release \
+  && JEMALLOC_SYS_WITH_LG_PAGE="$([ "$(uname -m)" = aarch64 ] && echo 16 || echo 12)" cargo build --release \
   && find . -type d -name 'src' -not -path './target/*' -prune -exec rm -rf {} \; \
   && find . -mindepth 1 -maxdepth 1 -type d | while read -r i; do find ./target/ -type d -name "${i#./}-*" -prune -exec rm -rf {} \;; done
 
 # Copy source code (heavily relies on .dockerignore)
 COPY . .
 # Build the final application, leveraging the cached dependencies
-RUN cargo build --release
+RUN JEMALLOC_SYS_WITH_LG_PAGE="$([ "$(uname -m)" = aarch64 ] && echo 16 || echo 12)" cargo build --release
 
 # ---- Runtime Stage ----
 # Use a distroless base image for the final container without shell support, to get sha run:

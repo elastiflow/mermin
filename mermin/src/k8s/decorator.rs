@@ -411,7 +411,7 @@ impl<'a> Decorator<'a> {
         value: Option<&str>,
         is_source: bool,
     ) {
-        let attrs = flow_span.attrs_mut();
+        let attrs = flow_span.attrs_mut().k8s.get_or_insert_default();
 
         macro_rules! k8s_attr_mapping {
             ($(($attr:literal, $source_field:ident, $dest_field:ident)),* $(,)?) => {
@@ -456,7 +456,7 @@ impl<'a> Decorator<'a> {
                 .map(|(k, v)| (k.clone(), Arc::from(v.as_str())))
                 .collect::<HashMap<String, Arc<str>>>()
         });
-        let attrs = flow_span.attrs_mut();
+        let attrs = flow_span.attrs_mut().k8s.get_or_insert_default();
         match (is_source, attr_name) {
             (true, "pod.annotations") => attrs.source_k8s_pod_annotations = converted,
             (false, "pod.annotations") => attrs.destination_k8s_pod_annotations = converted,
@@ -523,7 +523,7 @@ impl<'a> Decorator<'a> {
             )
         };
 
-        let attrs = flow_span.attrs_mut();
+        let attrs = flow_span.attrs_mut().k8s.get_or_insert_default();
         attrs.network_policies_ingress = format_names(ingress_policies);
         attrs.network_policies_egress = format_names(egress_policies);
     }
