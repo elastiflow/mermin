@@ -253,6 +253,8 @@ These metrics offer insight into the internal channels used for data transmissio
   - `channel`: `packet_worker`, `producer_output`, `decorator_output`
   - `status`: `success`, `error`, `backpressure`
 
+  For `producer_output`, `backpressure` counts sends that had to wait for a free slot. Those spans are also counted as `success` once they are sent.
+
 ### Pipeline Metrics (`mermin_pipeline_*`)
 
 These metrics offer insight into the internal pipelines used for data mutation (flow generation, decoration).
