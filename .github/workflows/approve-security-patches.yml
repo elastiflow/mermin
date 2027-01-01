@@ -1,0 +1,13 @@
+name: Approve security patches
+
+on:
+  pull_request_target:
+    types: [labeled, synchronize, auto_merge_enabled]
+
+permissions: {}
+
+jobs:
+  approve:
+    permissions:
+      pull-requests: write
+    uses: elastiflow/gha-reusable/.github/workflows/reusable_approve_security_patches.yml@v0
