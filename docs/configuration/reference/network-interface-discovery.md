@@ -16,7 +16,7 @@ A full configuration example can be found in the [Default Configuration](../defa
 
   **Type:** List of Strings
 
-  **Default:** `["veth*", "tunl*", "ip6tnl*", "vxlan*", "flannel*", "cali*", "cilium_*", "lxc*", "gke*", "eni*", "azure*", "ovn-k8s*"]`
+  **Default:** `["veth*", "cali*", "cilium_*", "lxc*", "gke*", "eni*", "azure*", "ovn-k8s*"]`
 
   **Example:** Monitor only physical interfaces
 
@@ -206,11 +206,7 @@ If `interfaces` is empty or not specified, Mermin uses these defaults. Both an e
 ```hcl
 discovery "instrument" {
   interfaces = [
-    "veth*",      # Same-node pod-to-pod traffic
-    "tunl*",      # Calico IPIP tunnels (IPv4)
-    "ip6tnl*",    # IPv6 tunnels (Calico, dual-stack)
-    "vxlan*",     # VXLAN overlays
-    "flannel*",   # Flannel interfaces
+    "veth*",      # Pod interfaces (most CNIs)
     "cali*",      # Calico interfaces
     "cilium_*",   # Cilium overlays
     "lxc*",       # Cilium pod interfaces
@@ -222,12 +218,11 @@ discovery "instrument" {
 }
 ```
 
-**Strategy**: Complete visibility without flow duplication
+**Strategy**: Watch pod traffic on the pod interfaces
 
-* **`veth*`** captures all same-node pod-to-pod traffic (works with all bridge-based CNIs)
-* **Tunnel/overlay interfaces** (`tunl*`, `ip6tnl*`, `vxlan*`, `flannel*`) capture inter-node traffic for both IPv4 and IPv6
+* **`veth*`** captures all pod traffic on each node (works with all bridge-based CNIs)
 * **CNI-specific interfaces** (`cali*`, `cilium_*`, `lxc*`, `gke*`, `eni*`, `azure*`, `ovn-k8s*`) for various network plugins
-* **No physical interfaces** (`eth*`, `ens*`) or bridge interfaces (`cni0`, `docker0`) to avoid duplication or missing same-node traffic
+* **No tunnel devices** (`tunl*`, `ip6tnl*`, `vxlan*`, `flannel*`), **physical interfaces** (`eth*`, `ens*`), or bridge interfaces (`cni0`, `docker0`), because they carry the same packets and would count them twice
 
 This works for most CNI configurations including Flannel, Calico, Cilium, kindnetd, and cloud providers. Supports dual-stack (IPv4+IPv6) clusters.
 
@@ -235,16 +230,15 @@ This works for most CNI configurations including Flannel, Calico, Cilium, kindne
 
 The interfaces you monitor determine what traffic Mermin captures:
 
-### Complete Visibility (Default)
+### Pod Interfaces (Default)
 
-Monitor veth pairs and tunnel/overlay interfaces:
+Monitor the host side of each pod's interface:
 
 ```hcl
 discovery "instrument" {
   interfaces = [
-    "veth*",      # Same-node traffic
-    "tunl*",      # Inter-node tunnels (Calico)
-    "flannel*",   # Inter-node (Flannel)
+    "veth*",      # Most CNIs
+    "cali*",      # Calico
     # ... other CNI-specific patterns
   ]
 }
@@ -253,11 +247,12 @@ discovery "instrument" {
 **Captures:**
 
 * ✅ Same-node pod-to-pod traffic (via veth)
-* ✅ Inter-node traffic (via tunnel/overlay interfaces)
-* ✅ No flow duplication (separate packet paths)
+* ✅ Inter-node pod traffic (via veth on each node)
+* ❌ Host-network traffic that leaves through a tunnel device
 
 **Trade-offs:**
 
+* ⚠️ Traffic between two pods on the same node is seen on both veths and counted twice
 * ⚠️ Higher overhead (monitors many veth interfaces in large clusters)
 * ⚠️ Veth interfaces churn (created/destroyed with pods)
 
@@ -318,7 +313,7 @@ discovery "instrument" {
 * Compliance or security auditing
 
 {% hint style="info" %}
-For most use cases, the default configuration (complete visibility with veth + tunnel interfaces) provides comprehensive observability without duplication.
+For most use cases, the default configuration (pod interfaces only) is enough. Watch `eth*` instead when you need `tunnel.*` attributes for VXLAN or Geneve traffic.
 {% endhint %}
 
 ## Dynamic Interface Discovery
@@ -692,7 +687,7 @@ discovery "instrument" {
 ```hcl
 discovery "instrument" {
   # Not the default: use when you want inter-node/external traffic only.
-  # The actual default is the complete-visibility set (veth*, tunl*, etc.) above.
+  # The actual default is the pod-interface set (veth*, cali*, etc.) above.
   interfaces = ["eth*", "ens*", "en*"]
 }
 ```
@@ -728,7 +723,7 @@ discovery "instrument" {
 
 {% tabs %}
 {% tab title="Configure More" %}
-1. [**Configure Tunnel Protocol Detection**](network-packet-parser.md): Handle VXLAN, Geneve, and WireGuard
+1. [**Configure Tunnel Protocol Detection**](network-packet-parser.md): Handle VXLAN and Geneve
 2. [**Filter Flows by Interface**](flow-span-filters.md): Reduce noise from specific interfaces
 {% endtab %}
 

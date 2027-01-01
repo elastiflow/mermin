@@ -17,6 +17,7 @@
 pub const ETH_LEN: usize = 14;
 
 pub const ETH_ETHER_TYPE_OFFSET: usize = 12;
+pub const ETH_DST_MAC_ADDR_OFFSET: usize = 0;
 pub const ETH_SRC_MAC_ADDR_OFFSET: usize = 6;
 
 /// Destination MAC address.

@@ -70,12 +70,12 @@ discovery "instrument" {
 
 ### Flannel
 
-Flannel uses CNI bridge interfaces:
+Flannel creates one veth on the host for each pod:
 
 ```hcl
 discovery "instrument" {
-  # Flannel typically uses cni0 or flannel.1
-  interfaces = ["eth*", "ens*", "cni*", "flannel.*"]
+  # cni0 and flannel.1 carry the same packets, so adding them counts traffic twice
+  interfaces = ["veth*"]
 }
 ```
 

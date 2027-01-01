@@ -433,7 +433,6 @@ impl Conf {
             event.name = "config.parser",
             geneve.port = self.parser.geneve_port,
             vxlan.port = self.parser.vxlan_port,
-            wireguard.port = self.parser.wireguard_port,
             "parser configuration"
         );
 
@@ -460,8 +459,6 @@ pub struct ParserConf {
     pub geneve_port: u16,
     /// Port number for VXLAN tunnel detection (IANA default: 4789)
     pub vxlan_port: u16,
-    /// Port number for WireGuard tunnel detection (IANA default: 51820)
-    pub wireguard_port: u16,
 }
 
 impl Default for ParserConf {
@@ -469,7 +466,6 @@ impl Default for ParserConf {
         Self {
             geneve_port: 6081,
             vxlan_port: 4789,
-            wireguard_port: 51820,
         }
     }
 }
@@ -509,29 +505,21 @@ pub struct InstrumentOptions {
 impl Default for InstrumentOptions {
     fn default() -> Self {
         Self {
-            // Default strategy: complete visibility without flow duplication
+            // Default strategy: watch pod traffic on the pod's own interface
             //
             // Approach:
-            // 1. Monitor veth* for same-node pod-to-pod traffic (all bridge-based CNIs)
-            // 2. Monitor tunnel/overlay interfaces for inter-node traffic
-            //    - These don't overlap with veth (separate packet paths)
-            //    - Avoids duplication from monitoring physical interfaces (eth*, ens*)
+            // 1. Monitor veth* (and CNI pod interfaces) where every pod packet crosses the node
+            // 2. Do NOT monitor tunnel devices (vxlan*, flannel*, tunl*, ip6tnl*): they carry the
+            //    same inner packets as the pod veths, so the same packet would be counted twice
+            // 3. Do NOT monitor physical interfaces (eth*, ens*) for the same reason
+            // A packet between two pods on the same node still crosses both veths and counts twice
             //
             // Coverage:
-            // - Bridge-based CNIs (Flannel host-gw, Calico BGP, kindnetd): veth* captures all
-            // - Overlay CNIs (Flannel VXLAN, Calico IPIP): veth* + tunnel interfaces
+            // - Bridge-based CNIs (Flannel, Calico, kindnetd): veth* sees all pod traffic
             // - Cilium: lxc*/cilium_* interfaces with native eBPF integration
             // - Cloud CNIs (GKE, AWS, Azure): provider-specific interfaces
-            //
-            // Note: Does NOT monitor physical interfaces (eth*, ens*) by default to avoid:
-            // - Flow duplication (seeing same packet on veth AND eth)
-            // - Missing same-node traffic (never hits physical interface)
             interfaces: vec![
                 "veth*".to_string(),    // All bridge-based CNI same-node traffic
-                "tunl*".to_string(),    // Calico IPIP tunnels (IPv4 inter-node)
-                "ip6tnl*".to_string(),  // IPv6 tunnels (Calico IPv6, dual-stack)
-                "vxlan*".to_string(),   // Flannel/generic VXLAN (inter-node)
-                "flannel*".to_string(), // Flannel interfaces
                 "cali*".to_string(),    // Calico workload interfaces
                 "cilium_*".to_string(), // Cilium overlay interfaces
                 "lxc*".to_string(),     // Cilium pod interfaces
@@ -806,10 +794,10 @@ pub struct FlowCapture {
     /// Uses `BPF_F_NO_PREALLOC`: memory grows on demand as flows are tracked, up to this
     /// limit. Once full, new flow insert attempts are dropped.
     ///
-    /// Per-entry cost: ~310 bytes (FlowStats: 232 + FlowKey: 40 aligned + htab_elem: ~38).
-    /// Maximum kernel memory when fully populated: capacity × ~310 bytes.
+    /// Per-entry cost: ~358 bytes (FlowStats: 280 + FlowKey: 40 aligned + htab_elem: ~38).
+    /// Maximum kernel memory when fully populated: capacity × ~358 bytes.
     ///
-    /// Default (16,384) targets typical deployments: ~5.1 MB maximum kernel memory.
+    /// Default (16,384) targets typical deployments: ~5.9 MB maximum kernel memory.
     /// This covers ~3,200 flow records/s at the default 5s poll interval.
     ///
     /// Formula: concurrent_flows = flows_per_sec × avg_flow_lifetime_seconds
@@ -831,13 +819,14 @@ pub struct FlowCapture {
     /// channels absorb backpressure.
     ///
     /// **Memory**: This buffer size is allocated PER NODE (not per CPU).
-    /// Each entry is 234 bytes (FlowEvent size), so default 1024 entries = ~240 KB.
+    /// Each entry is 48 bytes (38-byte FlowEvent + 8-byte record header, padded to 8), so the
+    /// default 1024 entries = 48 KB.
     ///
     /// **Sizing guide** based on new flows per second (FPS):
-    /// - General/Mixed (50-500 FPS):       1024 entries (~240 KB) - default ✓
-    /// - High Traffic (500-2K FPS):        2048 entries (~480 KB) - 2x buffer
-    /// - Very High Traffic (2K-5K FPS):    4096 entries (~960 KB) - 4x buffer
-    /// - Extreme Traffic (>5K FPS):        8192+ entries (~1.9 MB+) - scale as needed
+    /// - General/Mixed (50-500 FPS):       1024 entries (48 KB) - default ✓
+    /// - High Traffic (500-2K FPS):        2048 entries (96 KB) - 2x buffer
+    /// - Very High Traffic (2K-5K FPS):    4096 entries (192 KB) - 4x buffer
+    /// - Extreme Traffic (>5K FPS):        8192+ entries (384 KB+) - scale as needed
     ///
     /// **Formula**: buffer_capacity_entries = (fps × burst_duration_seconds)
     /// - Example: 1,000 FPS × 2s burst = 2,000 entries → use 2048
@@ -859,7 +848,8 @@ impl Default for FlowCapture {
 impl FlowCapture {
     /// Convert flow_events_capacity (entries) to bytes for eBPF ring buffer initialization
     pub fn flow_events_capacity_bytes(&self) -> u32 {
-        self.flow_events_capacity * size_of::<FlowEvent>() as u32
+        // The kernel adds an 8-byte header to each record and pads it to 8 bytes.
+        self.flow_events_capacity * (size_of::<FlowEvent>() as u32 + 8).next_multiple_of(8)
     }
 }
 
@@ -880,7 +870,7 @@ pub struct FlowProducer {
     /// Capacity for each worker thread's queue (default: 1024)
     ///
     /// Determines how many raw eBPF events can be buffered per worker before drops occur.
-    /// Total worker buffer memory = workers × worker_queue_capacity × ~234 bytes.
+    /// Total worker buffer memory = workers × worker_queue_capacity × 38 bytes.
     /// Default (1,024) provides 4,096 total buffered events across 4 workers.
     /// Scale up if metrics show dropped events under sustained burst traffic.
     pub worker_queue_capacity: usize,
@@ -991,8 +981,8 @@ impl PipelineOptions {
         let span_decorated_size = size_of::<FlowSpan>() as u64 + 2048;
 
         let capture_bytes = {
-            let stats_map = self.flow_capture.flow_stats_capacity as u64 * 300;
-            let ring_buf = self.flow_capture.flow_events_capacity as u64 * flow_event_size;
+            let stats_map = self.flow_capture.flow_stats_capacity as u64 * 358;
+            let ring_buf = self.flow_capture.flow_events_capacity_bytes() as u64;
             stats_map + ring_buf
         };
 
@@ -1065,7 +1055,7 @@ mod tests {
     use figment::Jail;
     use tracing::Level;
 
-    use super::{Conf, InstrumentOptions, ParserConf, PipelineOptions};
+    use super::{Conf, FlowCapture, InstrumentOptions, ParserConf, PipelineOptions};
     use crate::{
         metrics::opts::MetricsOptions,
         otlp::opts::{ExportOptions, ExporterProtocol},
@@ -1112,10 +1102,6 @@ mod tests {
             cfg.discovery.instrument.interfaces,
             vec![
                 "veth*".to_string(),
-                "tunl*".to_string(),
-                "ip6tnl*".to_string(),
-                "vxlan*".to_string(),
-                "flannel*".to_string(),
                 "cali*".to_string(),
                 "cilium_*".to_string(),
                 "lxc*".to_string(),
@@ -1157,10 +1143,6 @@ mod tests {
         assert_eq!(
             cfg.parser.vxlan_port, 4789,
             "VXLAN port should be 4789 (IANA default)"
-        );
-        assert_eq!(
-            cfg.parser.wireguard_port, 51820,
-            "WireGuard port should be 51820 (IANA default)"
         );
 
         assert_eq!(
@@ -1890,7 +1872,6 @@ internal "metrics" {
 parser:
   geneve_port: 7000
   vxlan_port: 8000
-  wireguard_port: 9000
                 "#,
             )?;
 
@@ -1899,7 +1880,6 @@ parser:
 
             assert_eq!(cfg.parser.geneve_port, 7000);
             assert_eq!(cfg.parser.vxlan_port, 8000);
-            assert_eq!(cfg.parser.wireguard_port, 9000);
 
             Ok(())
         });
@@ -1915,7 +1895,7 @@ parser:
 parser {
     geneve_port = 7000
     vxlan_port = 8000
-    wireguard_port = 9000
+    wireguard_port = 9000 # removed setting: old configs must still load
 }
                 "#,
             )?;
@@ -1925,7 +1905,6 @@ parser {
 
             assert_eq!(cfg.parser.geneve_port, 7000);
             assert_eq!(cfg.parser.vxlan_port, 8000);
-            assert_eq!(cfg.parser.wireguard_port, 9000);
 
             Ok(())
         });
@@ -2066,10 +2045,6 @@ shutdown_timeout: 2min
             "Geneve default port should be 6081"
         );
         assert_eq!(parser.vxlan_port, 4789, "VXLAN default port should be 4789");
-        assert_eq!(
-            parser.wireguard_port, 51820,
-            "WireGuard default port should be 51820"
-        );
     }
 
     #[test]
@@ -3264,6 +3239,16 @@ internal {
 
             Ok(())
         });
+    }
+
+    #[test]
+    fn test_flow_events_capacity_bytes_fits_requested_records() {
+        let capture = FlowCapture {
+            flow_events_capacity: 1700,
+            ..FlowCapture::default()
+        };
+        // 38-byte event + 8-byte header, padded to 48 bytes per ring buffer record.
+        assert_eq!(capture.flow_events_capacity_bytes(), 1700 * 48);
     }
 
     #[test]

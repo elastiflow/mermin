@@ -12,13 +12,13 @@ Think of it like watching a package move through the postal system:
 
 - **At the sender's house** (veth): You see the gift box with "To: Mom" written on it
 - **On the delivery truck** (eth0): You see the gift box inside a shipping container labeled "Truck A → Warehouse B"
-- **At the sorting facility** (tunnel interface): You can see both the shipping container AND the gift box inside
+- **At the sorting facility** (tunnel interface): You see the gift box just before it goes into the container, or just after it comes out
 
 Here's what traffic looks like at each layer:
 
-- **Physical interfaces** (`eth*`, `ens*`): Encapsulated traffic with tunnel headers and node IPs
+- **Physical interfaces** (`eth*`, `ens*`): Encapsulated traffic with tunnel headers and node IPs. Mermin decapsulates VXLAN and Geneve here, so these flows show pod IPs plus `tunnel.*` attributes
 - **Veth interfaces** (`veth*`): Decapsulated traffic showing pod IPs and application protocols
-- **Tunnel interfaces** (`tunl*`, `flannel*`): Both layers visible - tunnel metadata plus inner packet headers
+- **Tunnel interfaces** (`vxlan*`, `flannel*`): The same inner packets as the veths, without the tunnel headers
 
 ## How Traffic Actually Flows Through the Network Stack
 
@@ -153,8 +153,7 @@ This is where you see the "real" network traffic at the node level - all the tun
 
 **What's invisible:**
 
-- Pod IPs - buried deep inside the tunnel encapsulation
-- Application protocols - hidden behind encryption/encapsulation
+- Pod IPs and application protocols inside encrypted tunnels (WireGuard, IPsec) or tunnels Mermin does not parse (IPIP, GRE)
 - Same-node traffic - it shortcuts through the bridge, never touches eth0
 - Decrypted content - you only see encrypted payloads
 
@@ -171,22 +170,23 @@ Inner TCP: 45678 → 80
 Payload: HTTP GET / HTTP/1.1...
 ```
 
-### Tunnel Interfaces (tunl*, flannel*): The Best of Both Worlds
+Mermin reports this packet as the inner flow (10.244.1.5:45678 → 10.244.2.8:80) and puts the outer headers in `tunnel.*`. The UDP port must match [`parser.vxlan_port` or `parser.geneve_port`](../configuration/reference/network-packet-parser.md). If it does not, you only see the outer UDP flow between the nodes.
 
-Tunnel interfaces give you a hybrid view - they sit at the point where the kernel does encapsulation/decapsulation, so you can see both layers!
+### Tunnel Interfaces (vxlan*, flannel*): The Inner Packets Again
+
+The kernel adds the tunnel headers after a packet leaves the tunnel interface, and removes them before a packet arrives on it. You see inner packets only.
 
 **What you can see:**
 
-- Outer (node) IPs AND inner (pod) IPs - both at once!
-- Tunnel metadata (VNI, tunnel type)
-- Inner application protocols - the actual HTTP, gRPC, etc.
-- Inter-node traffic with full context
+- Inner (pod) IPs and application protocols of inter-node traffic
+- Traffic from host-network processes that is routed into the overlay
 
 **What's invisible:**
 
+- Outer (node) IPs, VNI, and tunnel type - use the physical interface for those
 - Same-node traffic - it never gets tunneled in the first place
 
-This is the sweet spot for troubleshooting inter-node communication issues, because you get the complete picture.
+These are the same packets the veths carry, so monitoring both counts inter-node traffic twice.
 
 ## Why Some Protocols Never Show Up on veth*
 
@@ -259,37 +259,31 @@ discovery "instrument" {
 
 **Best for**: Application performance monitoring, service mesh visibility, debugging application-level issues
 
-### Comprehensive Setup: veth + Tunnel Interfaces (Recommended)
+### Overlay Setup: Physical Interfaces with Decapsulation
 
-For complete visibility into both application traffic AND infrastructure, monitor veth along with tunnel interfaces:
+To see which nodes and VNI carry each inter-node pod flow, monitor the node uplink instead of the veths:
 
 ```hcl
 discovery "instrument" {
-  interfaces = [
-    "veth*",      # Same-node traffic + pod IPs
-    "tunl*",      # Calico IPIP tunnels
-    "ip6tnl*",    # IPv6 tunnels
-    "flannel*",   # Flannel VXLAN interfaces
-    "vxlan*",     # Generic VXLAN interfaces
-    # Do NOT add eth* (causes duplication - see below!)
-  ]
+  interfaces = ["eth*", "ens*"]
 }
 
 parser {
   geneve_port = 6081
-  vxlan_port = 4789
-  wireguard_port = 51820
+  vxlan_port = 8472  # Linux Flannel. Use 4789 for IANA-default VXLAN
 }
 ```
 
-**Why this is the sweet spot:**
+**What you get:**
 
-- Veth captures same-node traffic cleanly
-- Tunnel interfaces capture inter-node traffic with both pod IPs AND tunnel metadata
-- No flow duplication because they're on separate paths
-- Complete visibility: you see application behavior AND infrastructure details
+- Inter-node VXLAN and Geneve traffic with pod IPs and `tunnel.*` attributes (node IPs, ports, VNI)
+- Few interfaces to attach to
 
-**Best for**: Complete Kubernetes observability, troubleshooting CNI issues, capacity planning
+**What you'll miss:**
+
+- Same-node traffic - it never reaches the physical interface
+
+**Best for**: Troubleshooting CNI and overlay issues
 
 ### Why You Shouldn't Monitor eth\* with veth\*
 
@@ -300,17 +294,13 @@ Here's what happens when Pod A talks to Pod B across nodes:
 ```text
 Pod A → Pod B (inter-node):
   1. vethXXX (outbound) → Flow recorded: PodA→PodB
-  2. eth0 (encapsulated) → Flow recorded: Node1→Node2 UDP 4789
-  3. vethYYY (inbound) → Flow recorded: PodA→PodB (duplicate!)
+  2. eth0 (encapsulated) → Counted again on the same node: PodA→PodB with tunnel.* attributes
+  3. eth0 and vethYYY on the other node → Counted twice there too
 ```
 
-You end up with the same logical flow appearing three times in your data:
+The veth copy and the decapsulated eth0 copy share one flow, so its packet and byte counts are doubled on each node.
 
-- Once at the sender's veth
-- Once at the receiver's veth (duplicate!)
-- Once as encapsulated node traffic on eth0
-
-This inflates your metrics and makes analysis confusing. Stick with either veth + tunnel interfaces OR just eth*, but not both.
+This inflates your metrics and makes analysis confusing. Stick with either the pod interfaces OR just eth*, but not both. The same applies to `flannel*` and `vxlan*` alongside `veth*`.
 
 ## Choosing the Right Configuration for Your Use Case
 
@@ -320,10 +310,10 @@ Not sure which interfaces to monitor? Here's a guide based on what you're trying
 |---------------------------------------|-----------------------------|-----------------------------------------------------|
 | **Pod application monitoring**        | `veth*` only                | See actual application traffic without tunnel noise |
 | **Network infrastructure monitoring** | `eth*`, `ens*` only         | See node-level routing, tunnels, bandwidth usage    |
-| **Complete Kubernetes observability** | `veth*` + tunnel interfaces | See both pod traffic and tunnel metadata            |
+| **Complete Kubernetes observability** | Defaults (pod interfaces)   | Same-node and inter-node pod traffic                |
 | **Debugging same-node traffic**       | `veth*` only                | Inter-node tunnels won't help here                  |
-| **Debugging inter-node routing**      | `eth*` or tunnel interfaces | Need to see node IPs and routing                    |
-| **CNI/overlay troubleshooting**       | Tunnel interfaces           | Need VNI, tunnel IDs, encapsulation metadata        |
+| **Debugging inter-node routing**      | `eth*`, `ens*` only         | Need to see node IPs and routing                    |
+| **CNI/overlay troubleshooting**       | `eth*`, `ens*` only         | Need VNI, tunnel IDs, encapsulation metadata        |
 
 ## CNI-Specific Configuration Examples
 
@@ -335,9 +325,9 @@ Different CNI plugins create different interface types and use different encapsu
 
 `vethXXX → bridge → flannel.1 → VXLAN encap → eth0 ──[network]──> eth0 → VXLAN decap → flannel.1 → bridge → vethYYY`
 
-**What to monitor:** `interfaces = ["veth*", "flannel*"]`
+**What to monitor:** `interfaces = ["veth*"]`, or `interfaces = ["eth0"]` with `parser.vxlan_port = 8472` for VXLAN tunnel details.
 
-This gives you clean pod traffic on veth and VXLAN tunnel details on flannel.1.
+`flannel.1` carries the same inner packets as the veths, so leave it out.
 
 ### Calico IPIP
 
@@ -345,9 +335,9 @@ This gives you clean pod traffic on veth and VXLAN tunnel details on flannel.1.
 
 `vethXXX → caliXXX → tunl0 → IPIP encap → eth0 ──[network]──> eth0 → IPIP decap → tunl0 → caliYYY → vethYYY`
 
-**What to monitor:** `interfaces = ["veth*", "cali*", "tunl*"]`
+**What to monitor:** `interfaces = ["veth*", "cali*"]`
 
-Calico uses its own cali* interfaces plus the tunl0 interface for IPIP tunneling.
+Calico uses its own cali* interfaces. IPIP is not decapsulated, so there are no `tunnel.*` attributes for it.
 
 ### Cilium (Native Routing)
 
@@ -379,14 +369,14 @@ You'll see clean application traffic on veth - by the time it reaches veth, Wire
 
 | Aspect                    | veth* Interfaces         | Physical Interfaces (eth*) | Tunnel Interfaces |
 |---------------------------|--------------------------|----------------------------|-------------------|
-| **Pod IPs**               | ✅ Always visible         | ❌ Hidden in tunnel         | ✅ Visible (inner) |
-| **Node IPs**              | ❌ Not visible            | ✅ Visible                  | ✅ Visible (outer) |
-| **Tunnels/Encryption**    | ❌ Decapsulated           | ✅ Visible                  | ✅ Visible         |
+| **Pod IPs**               | ✅ Always visible         | ✅ VXLAN and Geneve only    | ✅ Visible         |
+| **Node IPs**              | ❌ Not visible            | ✅ Visible                  | ❌ Not visible     |
+| **Tunnels/Encryption**    | ❌ Decapsulated           | ✅ Visible                  | ❌ Decapsulated    |
 | **Same-node traffic**     | ✅ Captured               | ❌ Never reaches physical   | ❌ Not tunneled    |
-| **Inter-node traffic**    | ✅ Decapsulated           | ✅ Encapsulated             | ✅ Both            |
-| **Application protocols** | ✅ Clear                  | ❌ Buried/encrypted         | ✅ Clear (inner)   |
+| **Inter-node traffic**    | ✅ Decapsulated           | ✅ Encapsulated             | ✅ Decapsulated    |
+| **Application protocols** | ✅ Clear                  | ✅ VXLAN and Geneve only    | ✅ Clear           |
 | **eBPF complexity**       | Low                      | High                       | Medium            |
-| **Flow duplication risk** | Low (with tunnel ifaces) | High (with veth)           | Low               |
+| **Flow duplication risk** | Same-node traffic only   | High (with veth)           | High (with veth)  |
 
 ## The Bottom Line
 
@@ -411,7 +401,7 @@ The Linux kernel does all the heavy lifting - decapsulation, decryption, and rou
 For most Kubernetes observability use cases, this is exactly what you want: insight into actual workload communication without getting lost in infrastructure tunneling complexity.
 Your applications don't know about VXLAN or WireGuard, and for monitoring application behavior, you usually don't need to either.
 
-**When you do need infrastructure visibility** (troubleshooting CNI issues, debugging tunnel problems, capacity planning), add tunnel interfaces to your configuration to see both layers.
+**When you do need infrastructure visibility** (troubleshooting CNI issues, debugging tunnel problems, capacity planning), monitor the physical interfaces instead, where Mermin reports both layers for VXLAN and Geneve.
 
 ---
 

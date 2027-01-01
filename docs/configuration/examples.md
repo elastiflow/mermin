@@ -47,7 +47,6 @@ internal "metrics" {
 parser {
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 
 # Monitor physical and CNI interfaces

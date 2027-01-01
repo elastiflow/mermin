@@ -140,7 +140,7 @@ Attributes are organized into logical groups to keep the convention clean and qu
 | `flow.*`                     | The conversation itself — metrics, state, and metadata that can change over the flow's lifetime |
 | `network.*`                  | Protocol-specific details that remain static for the flow (IP version, transport protocol)      |
 | `source.*` / `destination.*` | Information about the two endpoints, including addresses, ports, and Kubernetes metadata        |
-| `tunnel.*`                   | Encapsulation details when traffic is tunneled (VXLAN, Geneve, WireGuard, etc.)                 |
+| `tunnel.*`                   | Encapsulation details when traffic is tunneled (VXLAN, Geneve)                                  |
 
 ### Kubernetes Enrichment
 

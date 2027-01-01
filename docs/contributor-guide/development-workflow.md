@@ -67,7 +67,7 @@ Mermin supports configuration in both **HCL** and **YAML** formats. A comprehens
 - **Kubernetes metadata enrichment**: Default Pod, Service, Deployment associations and selectors
 - **Interface discovery**: Defaults for automatic detection and attachment to network interfaces
 - **Flow filtering**: Configurable filters for source, destination, network, and flow attributes
-- **Parser options**: Tunnel protocol detection (VXLAN, Geneve, WireGuard) and protocol parsing flags
+- **Parser options**: Tunnel protocol detection (VXLAN, Geneve)
 - **Logging**: Set to `info` level by default
 
 For local development, create a minimal configuration in the `local/` directory. Here's a simple starter config that enables stdout output:

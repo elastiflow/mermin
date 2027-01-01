@@ -1,12 +1,12 @@
 # Configure Parsing of Network Packet
 
-The parser configuration controls how Mermin's eBPF programs detect and parse tunneled traffic by specifying UDP ports for VXLAN, Geneve, and WireGuard.
+The parser configuration controls how Mermin's eBPF programs detect and parse tunneled traffic by specifying UDP ports for VXLAN and Geneve.
 
 ## Overview
 
 Mermin's parser configuration allows you to:
 
-- Specify UDP ports for tunnel protocol detection (VXLAN, Geneve, WireGuard)
+- Specify UDP ports for tunnel protocol detection (VXLAN, Geneve)
 - Match your CNI or overlay network's tunnel port settings so inner (pod) traffic is visible
 
 Correct port configuration ensures flows show inner source/destination (e.g., pod IPs) instead of only tunnel endpoints (node IPs). These settings do not add configurable parsing depth or IPv6 extension options; only tunnel ports are configurable.
@@ -18,7 +18,6 @@ parser {
   # Tunnel port detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -90,41 +89,7 @@ parser {
 
 ```hcl
 parser {
-  vxlan_port = 8472  # Flannel's default in older versions
-}
-```
-
-#### `wireguard_port`
-
-**Type:** Integer (port number) **Default:** `51820`
-
-UDP port number for WireGuard tunnel detection.
-
-**Description:**
-
-- [WireGuard](https://www.wireguard.com/) is a modern VPN protocol
-- Default port: 51820 (not IANA assigned, but widely adopted)
-- Used for secure site-to-site or pod-to-pod encrypted connections
-
-**When to customize:**
-
-- WireGuard configured with custom listen port
-- Multiple WireGuard tunnels with different ports
-- Security requirements for non-default ports
-
-**Example:**
-
-```hcl
-parser {
-  wireguard_port = 51820  # Default WireGuard port
-}
-```
-
-**Custom port example:**
-
-```hcl
-parser {
-  wireguard_port = 51821  # Custom WireGuard port
+  vxlan_port = 8472  # Flannel and Cilium default on Linux
 }
 ```
 
@@ -134,15 +99,15 @@ parser {
 
 1. **Outer Header Parsing**:
    - Mermin's eBPF program examines the outer IP header
-   - Checks UDP destination port against configured tunnel ports
+   - Checks UDP source and destination ports against configured tunnel ports
 2. **Tunnel Type Detection**:
-   - If port matches `vxlan_port` → Parse as VXLAN
-   - If port matches `geneve_port` → Parse as Geneve
-   - If port matches `wireguard_port` → Parse as WireGuard
+   - If port matches `vxlan_port` and the VNI flag is set → Parse as VXLAN
+   - If port matches `geneve_port` and the payload is Ethernet → Parse as Geneve
 3. **Inner Header Parsing**:
    - Extract encapsulated packet
    - Parse inner IP, TCP/UDP headers
    - Generate flow records using inner headers
+   - Inner frames that are not TCP, UDP, or ICMP over IP (for example ARP) stay on the outer UDP flow
 4. **Flow Attributes**:
    - Flow records contain both outer and inner header information
    - Tunnel type is recorded in flow metadata
@@ -166,12 +131,11 @@ parser {
 
 ### Flannel with VXLAN
 
-Flannel typically uses VXLAN on port 8472 (older) or 4789 (newer):
+Flannel uses the Linux kernel's VXLAN port, 8472, unless its `Port` setting is changed:
 
 ```hcl
 parser {
-  vxlan_port = 4789  # Modern Flannel
-  # vxlan_port = 8472  # Legacy Flannel
+  vxlan_port = 8472  # Flannel on Linux
 }
 ```
 
@@ -192,16 +156,6 @@ Cilium can use Geneve for overlay networking:
 ```hcl
 parser {
   geneve_port = 6081  # Cilium Geneve overlay
-}
-```
-
-### WireGuard Encryption
-
-If using WireGuard for pod-to-pod encryption:
-
-```hcl
-parser {
-  wireguard_port = 51820  # Default WireGuard
 }
 ```
 
@@ -252,16 +206,6 @@ kubectl -n kube-system get configmap cilium-config -o yaml | grep -i geneve
 # Check NSX-T configuration documentation
 ```
 
-### Identifying WireGuard Port
-
-```bash
-# Check WireGuard configuration
-kubectl get configmap -n kube-system -o yaml | grep -i wireguard
-
-# Or check node configuration
-ssh node "sudo wg show"
-```
-
 ## Multiple Tunnel Types
 
 Some environments use multiple tunnel types simultaneously. Configure all relevant ports:
@@ -269,13 +213,10 @@ Some environments use multiple tunnel types simultaneously. Configure all releva
 ```hcl
 parser {
   # VXLAN for main overlay network (Flannel)
-  vxlan_port = 4789
+  vxlan_port = 8472
 
   # Geneve for service mesh (NSX-T)
   geneve_port = 6081
-
-  # WireGuard for encryption
-  wireguard_port = 51820
 }
 ```
 
@@ -289,7 +230,7 @@ parser {
 
 ### When to Disable
 
-Tunnel parsing cannot be disabled, but misconfigured ports may cause:
+Set a port to `0` to turn off detection for that protocol. Misconfigured ports may cause:
 
 - Incorrect tunnel detection
 - Flows attributed to wrong source/destination
@@ -349,7 +290,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -360,7 +300,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -371,7 +310,6 @@ parser {
   # Tunnel detection
   geneve_port = 6081
   vxlan_port = 4789
-  wireguard_port = 51820
 }
 ```
 
@@ -382,8 +320,7 @@ parser {
 parser {
   # Tunnel protocol detection ports
   geneve_port = 6081      # Cilium, NSX-T (IANA standard)
-  vxlan_port = 4789       # Flannel, Calico (IANA standard)
-  wireguard_port = 51820  # WireGuard VPN (default port)
+  vxlan_port = 4789       # Calico (IANA standard). Flannel uses 8472
 }
 ```
 
@@ -412,6 +349,10 @@ parser {
 ### Multiple Ports for Same Protocol
 
 If your environment uses multiple ports for the same tunnel protocol (e.g., multiple VXLAN configurations), Mermin currently supports only one port per protocol type. Choose the most commonly used port or consult support for multi-port scenarios.
+
+### Overlapping Pod IPs in Different VNIs
+
+Flows are keyed on the inner source and destination, not on the VNI. If two overlay networks reuse the same IPs, flows with the same inner 5-tuple are merged and carry the `tunnel.*` attributes of the first one seen.
 
 ## Best Practices
 

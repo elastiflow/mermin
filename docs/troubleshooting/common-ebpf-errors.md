@@ -165,7 +165,7 @@ ERROR mermin: ebpf - ring buffer full - dropping flow event for new flow
 - **High connection rate**: Sustained high rate of new flow creation (>1,000 FPS)
 - **Worker backpressure**: Downstream processing can't keep up (check worker channel metrics)
 
-**Note**: Flow tracking continues. The flow remains tracked in the FLOW_STATS map, but userspace does not receive the initial packet data for deep packet inspection on that specific flow.
+**Note**: Flow tracking continues. The flow remains tracked in the FLOW_STATS map, but userspace is not notified about that specific flow.
 
 **How to fix it:**
 

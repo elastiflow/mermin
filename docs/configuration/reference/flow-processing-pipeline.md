@@ -18,7 +18,7 @@ Configures eBPF-level flow tracking.
 - `flow_stats_capacity` attribute
 
   Max entries in the `FLOW_STATS` eBPF map. The map is created at this fixed size at program load time and does not resize at runtime. Uses `BPF_F_NO_PREALLOC`:
-  memory grows on demand as flows are tracked, up to this limit — so actual kernel memory equals the number of active concurrent flows × ~310 bytes (FlowStats: 232B + FlowKey: 40B aligned + htab_elem overhead: ~38B).
+  memory grows on demand as flows are tracked, up to this limit — so actual kernel memory equals the number of active concurrent flows × ~358 bytes (FlowStats: 280B + FlowKey: 40B aligned + htab_elem overhead: ~38B).
   Once full, new flows are dropped.
 
   **Type:** Integer
@@ -38,7 +38,7 @@ Configures eBPF-level flow tracking.
 - `flow_events_capacity` attribute
 
   Max entries in the `FLOW_EVENTS` ring buffer. This buffer carries new-flow notifications from eBPF to userspace — one event per unique flow, not per flow record. The ring buffer is created at this fixed size during eBPF program load.
-  Each entry is 234 bytes; default 1,024 entries = ~240 KB.
+  Each entry is 48 bytes; default 1,024 entries = 48 KB, rounded up to a power of two (64 KB).
 
   **Type:** Integer (entries)
 
@@ -88,7 +88,7 @@ Configures userspace flow processing.
 
 - `worker_queue_capacity` attribute
 
-  Per-worker event queue depth. Total worker buffer memory ≈ `workers × worker_queue_capacity × 234 bytes`. Scale up if metrics show `mermin_flow_events_total{status="dropped_backpressure"}` increasing.
+  Per-worker event queue depth. Total worker buffer memory ≈ `workers × worker_queue_capacity × 38 bytes`. Scale up if metrics show `mermin_flow_events_total{status="dropped_backpressure"}` increasing.
 
   **Type:** Integer
 
