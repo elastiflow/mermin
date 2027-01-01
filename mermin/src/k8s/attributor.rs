@@ -1791,10 +1791,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::k8s::{
-        owner_relations::{OwnerRelationsManager, OwnerRelationsRules},
-        selector_relations::SelectorRelationRule,
-    };
 
     /// Creates a test pod with the given name, labels, and owner references
     fn create_test_pod(
@@ -1887,6 +1883,7 @@ mod tests {
         }
     }
 
+    /// Creates a test NetworkPolicy with an optional pod selector
     fn create_test_network_policy(
         name: &str,
         namespace: &str,
@@ -1908,11 +1905,6 @@ mod tests {
 
     #[test]
     fn test_network_policy_omitted_pod_selector_applies_to_all_pods_in_namespace() {
-        use crate::k8s::{
-            owner_relations::{OwnerRelationsManager, OwnerRelationsRules},
-            selector::ResourceFilter,
-        };
-
         let (network_policies_store, mut network_policies_writer) = reflector::store();
         network_policies_writer.apply_watcher_event(&watcher::Event::Apply(
             create_test_network_policy("match-all", "default", None),
@@ -1936,6 +1928,13 @@ mod tests {
 
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0].metadata.name.as_deref(), Some("match-all"));
+
+        let other_ns_pod = create_test_pod("other-pod", "other", BTreeMap::new(), None);
+        let other_policies = attributor
+            .get_network_policies_for_pod(&other_ns_pod)
+            .expect("policy lookup should succeed");
+
+        assert!(other_policies.is_empty());
     }
 
     /// High-level integration test that proves both owner relations and selector relations
