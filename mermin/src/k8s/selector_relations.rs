@@ -234,7 +234,10 @@ impl SelectorRelationsManager {
             return self.extract_selector_generic(policy, rule);
         }
 
-        policy.spec.as_ref().map(|spec| spec.pod_selector.clone())
+        policy
+            .spec
+            .as_ref()
+            .map(|spec| spec.pod_selector.clone().unwrap_or_default())
     }
 
     fn extract_selector_from_service(
@@ -1041,5 +1044,39 @@ mod tests {
         let selector = manager.extract_selector_generic(&resource_json, &rule);
         // Should return None because the selector has no actual content
         assert!(selector.is_none());
+    }
+
+    #[test]
+    fn test_extract_selector_from_network_policy_omitted_pod_selector() {
+        use k8s_openapi::api::networking::v1::NetworkPolicySpec;
+
+        let manager = SelectorRelationsManager::new(vec![]);
+        let rule = NormalizedRule {
+            kind: "networkpolicy".to_string(),
+            to: "pod".to_string(),
+            selector_match_labels_field: None,
+            selector_match_expressions_field: None,
+        };
+
+        let policy_without_selector = NetworkPolicy {
+            spec: Some(NetworkPolicySpec {
+                pod_selector: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let selector = manager
+            .extract_selector_from_network_policy(&policy_without_selector, &rule)
+            .expect("omitted podSelector should produce default empty LabelSelector");
+        assert_eq!(selector, LabelSelector::default());
+        assert!(manager.selector_matches(&selector, &create_labels(&[("app", "web")])));
+        assert!(manager.selector_matches(&selector, &BTreeMap::new()));
+
+        let policy_without_spec = NetworkPolicy::default();
+        assert!(
+            manager
+                .extract_selector_from_network_policy(&policy_without_spec, &rule)
+                .is_none()
+        );
     }
 }
