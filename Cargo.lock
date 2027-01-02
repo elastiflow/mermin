@@ -1972,6 +1972,7 @@ dependencies = [
  "nix",
  "opentelemetry",
  "opentelemetry-otlp",
+ "opentelemetry-proto",
  "opentelemetry-stdout",
  "opentelemetry_sdk",
  "pnet",
