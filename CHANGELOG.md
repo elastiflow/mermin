@@ -1,3 +1,18 @@
+## [v0.5.6] - 2027-01-02
+
+### Bug Fixes
+
+- **deps:** Update rust crate tokio to 1.51.6 [security] (#632)
+- **deps:** Update rust crate serde_json to 1.0.157 [security] (#647)
+- **span:** Wait for the export channel instead of dropping spans (#655)
+- **span:** Shrink tracked flows and switch to jemalloc (#654)
+- **security:** Fix 14 security issues in url, kube, kube-client and 7 more (#648)
+- **export:** Retry otlp exports until max_export_timeout (#652)
+
+[v0.5.5..v0.5.6](https://github.com/elastiflow/mermin/compare/v0.5.5...v0.5.6)
+
+
+
 ## [v0.5.5] - 2026-11-29
 
 ### Bug Fixes
